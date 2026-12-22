@@ -1,9 +1,9 @@
+import { instructions, prior, type Prefs, type Memory } from '../shared/reading'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { ChatMessage, ChatRequestLog, RequestPart } from '../shared/types'
 import type { ApiMessage } from './apiClient'
-import { stripVocabBlock } from '../shared/vocab'
 
 export const MAX_MESSAGE_CHARS = 70_000
 export const MAX_CONTEXT_MESSAGES = 60
@@ -17,52 +17,35 @@ export interface BuiltRequest {
 }
 
 export function systemPrompt(projectTitle: string): string {
-  return `你是页边（Margin），一个中文阅读与学习助手。当前项目：《${projectTitle}》。回答准确、清晰，优先使用 Markdown；数学公式使用 LaTeX。`
+  return instructions
 }
 
-/**
- * Keeps the most recent history under a character budget. The conversation is
- * cut at a user boundary so an answer never appears without its question.
- */
-export function trimContext(messages: ChatMessage[], charBudget = MAX_MESSAGE_CHARS): ChatMessage[] {
-  let start = messages.length
-  let chars = 0
-  while (start >= 2 && messages.length - start < MAX_CONTEXT_MESSAGES) {
-    const user = messages[start - 2]
-    const answer = messages[start - 1]
-    if (user.role !== 'user' || answer.role !== 'assistant') break
-    chars += user.content.length + answer.content.length
-    if (chars > charBudget) break
-    start -= 2
-  }
-  return messages.slice(start)
-}
+type Past = ChatMessage & { memory?: Memory }
+type Options = { prefs: Prefs; scope: string; cloud: boolean }
 
-export function buildRequestMessages(
+function buildRequestMessages(
   projectTitle: string,
-  history: ChatMessage[],
+  history: Past[],
   userText: string,
   images: string[],
-  supportsVision: boolean
+  options: Options,
 ): ApiMessage[] {
-  const prompt = systemPrompt(projectTitle)
-  const result: ApiMessage[] = [{ role: 'system', content: prompt }]
-  trimContext(history, MAX_MESSAGE_CHARS - prompt.length - userText.length).forEach((message) => {
-    if (message.role !== 'user' && message.role !== 'assistant') return
-    result.push({
-      role: message.role,
-      content: message.role === 'assistant' ? stripVocabBlock(message.content) : message.content
-    })
-  })
+  const turns = []
+  for (let i = 0; i + 1 < history.length; i += 2) {
+    turns.push({ question: history[i].content, answer: history[i + 1].content, memory: history[i].memory })
+  }
+  const result: ApiMessage[] = [
+    { role: 'system', content: systemPrompt(projectTitle) },
+    ...prior(turns, userText, options.prefs, options.scope, options.cloud),
+  ]
   result.push({
     role: 'user',
-    content:
-      images.length && supportsVision
-        ? [
-            { type: 'text', text: userText },
-            ...images.map((url) => ({ type: 'image_url' as const, image_url: { url } }))
-          ]
-        : userText
+    content: images.length
+      ? [
+          { type: 'text', text: userText },
+          ...images.map((url) => ({ type: 'image_url' as const, image_url: { url } })),
+        ]
+      : userText,
   })
   return result
 }
@@ -77,14 +60,16 @@ export function describeRequest(messages: ApiMessage[]): ChatRequestLog['request
       parts: message.content.map((part): RequestPart =>
         part.type === 'text'
           ? { type: 'text', text: part.text }
-          : {
-              type: 'image_url',
-              imageUrl: part.image_url.url.startsWith('data:') ? '' : part.image_url.url,
-              description: part.image_url.url.startsWith('data:')
-                ? describeImage(part.image_url.url)
-                : part.image_url.url
-            }
-      )
+          : part.type === 'file'
+            ? { type: 'text', text: '[临时图片]' }
+            : {
+                type: 'image_url',
+                imageUrl: part.image_url.url.startsWith('data:') ? '' : part.image_url.url,
+                description: part.image_url.url.startsWith('data:')
+                  ? describeImage(part.image_url.url)
+                  : part.image_url.url,
+              },
+      ),
     }
   })
 }
@@ -98,7 +83,7 @@ export function describeImage(dataUrl: string): string {
 
 export async function writeRequestLog(
   logDir: string,
-  log: Omit<ChatRequestLog, 'images'> & { images: string[] }
+  log: Omit<ChatRequestLog, 'images'> & { images: string[] },
 ): Promise<ChatRequestLog> {
   await fs.mkdir(logDir, { recursive: true })
   let images = log.images
@@ -111,7 +96,7 @@ export async function writeRequestLog(
         const file = `${log.requestId}-${index + 1}.${ext}`
         await fs.writeFile(path.join(logDir, file), Buffer.from(match[2], 'base64'))
         return file
-      })
+      }),
     )
     images = fileNames.filter((file) => file !== '')
   }
@@ -132,7 +117,12 @@ export async function saveRequestRecord(logDir: string, record: ChatRequestLog):
   }
 }
 
-export async function readRequestLogs(logDir: string, limit = 50, since?: number, before?: number): Promise<ChatRequestLog[]> {
+export async function readRequestLogs(
+  logDir: string,
+  limit = 50,
+  since?: number,
+  before?: number,
+): Promise<ChatRequestLog[]> {
   let entries: string[]
   try {
     entries = await fs.readdir(logDir)
@@ -154,7 +144,10 @@ export async function readRequestLogs(logDir: string, limit = 50, since?: number
     try {
       const raw = await fs.readFile(path.join(logDir, file), 'utf8')
       const log = JSON.parse(raw) as ChatRequestLog
-      if ((since === undefined || log.createdAt >= since) && (before === undefined || log.createdAt < before)) {
+      if (
+        (since === undefined || log.createdAt >= since) &&
+        (before === undefined || log.createdAt < before)
+      ) {
         logs.push(log)
       }
     } catch {
@@ -173,14 +166,15 @@ export function buildRequest(
   assistantId: string,
   requestId: string,
   projectTitle: string,
-  history: ChatMessage[],
+  history: Past[],
   text: string,
   displayText: string,
   images: string[],
   screenContextApplied: boolean,
   ocrText: string,
   provider: { id: string; name: string; supportsVision: boolean },
-  model: string
+  model: string,
+  options: Options,
 ): { built: BuiltRequest; log: Omit<ChatRequestLog, 'images'> & { images: string[] } } {
   let apiText = text
   let outgoing = images
@@ -195,7 +189,13 @@ export function buildRequest(
     imageOmitted = images.length > 0 && !ocrApplied
     outgoing = []
   }
-  const messages = buildRequestMessages(projectTitle, history, apiText, outgoing, provider.supportsVision)
+  const messages = buildRequestMessages(projectTitle, history, apiText, outgoing, options)
+  const normal = new Set(history.map((m) => m.content))
+  const safe = messages.map((m, i) =>
+    i === 0 || i === messages.length - 1 || (typeof m.content === 'string' && normal.has(m.content))
+      ? m
+      : { role: m.role, content: '[上下文摘录或附件记忆已隐藏]' },
+  )
   const log = {
     requestId,
     projectId,
@@ -215,10 +215,10 @@ export function buildRequest(
       historyCount: history.length,
       sentMessageCount: messages.length,
       charLimit: MAX_MESSAGE_CHARS,
-      messageLimit: MAX_CONTEXT_MESSAGES
+      messageLimit: MAX_CONTEXT_MESSAGES,
     },
-    request: describeRequest(messages),
-    images
+    request: describeRequest(safe),
+    images,
   }
   return {
     built: {
@@ -226,8 +226,8 @@ export function buildRequest(
       apiText,
       imageOmitted,
       ocrApplied,
-      screenContextApplied
+      screenContextApplied,
     },
-    log
+    log,
   }
 }

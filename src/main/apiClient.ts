@@ -4,6 +4,7 @@ import { OPENAI_RESOURCE } from './chatgptAuth'
 import type { ApiProvider, ApiUsage, SearchStatus } from '../shared/types'
 
 export type ApiContentPart =
+  | import('../shared/reading').FilePart
   | { type: 'text'; text: string }
   | { type: 'image_url'; image_url: { url: string } }
 
@@ -94,9 +95,11 @@ function responsesBody(model: string, messages: ApiMessage[], webSearch: boolean
       if (role !== 'user' || typeof content === 'string') {
         return { role: role === 'system' ? 'developer' : role, content }
       }
-      return { role, content: content.map((part) => part.type === 'text'
-        ? { type: 'input_text', text: part.text }
-        : { type: 'input_image', image_url: part.image_url.url, detail: 'auto' }) }
+      return { role, content: content.map(part=>{
+        if(part.type==='file')throw Error('文件仅适用于 DeepSeek')
+        return part.type==='text'?{type:'input_text',text:part.text}
+          :{type:'input_image',image_url:part.image_url.url,detail:'auto'}
+      }) }
     }),
     ...(webSearch ? { tools: [{ type: 'web_search' }], tool_choice: { type: 'web_search' } } : {})
   }

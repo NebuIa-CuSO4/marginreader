@@ -57,8 +57,43 @@ final class ReaderApi {
             return result;
         }
     }
+    private JSONArray uploadPages(JSONObject p)throws Exception {
+        final String base="https://api.deepseek.com";
+        JSONObject body=p.getJSONObject("body");
+        if(!base.equals(endpoint(p))||!"deepseek-flash".equals(body.getString("model")))throw new Exception("仅支持官方视觉模型");
+        JSONArray messages=body.getJSONArray("messages"), refs=new JSONArray();
+        JSONArray parts=messages.getJSONObject(messages.length()-1).getJSONArray("content");
+        for(int i=0;i<parts.length();i++){
+            JSONObject part=parts.getJSONObject(i);
+            if(!"image_url".equals(part.getString("type")))continue;
+            String url=part.getJSONObject("image_url").getString("url");
+            int comma=url.indexOf(',');
+            if(comma<0||!url.substring(0,comma).matches("data:image/(png|jpeg|webp);base64"))throw new Exception("连续阅读仅支持 PNG、JPEG、WebP");
+            String mime=url.substring(5,url.indexOf(';'));
+            byte[] bytes=android.util.Base64.decode(url.substring(comma+1),0);
+            MultipartBody form=new MultipartBody.Builder().setType(MultipartBody.FORM)
+              .addFormDataPart("purpose","user_data")
+              .addFormDataPart("expires_after[anchor]","created_at")
+              .addFormDataPart("expires_after[seconds]","3600")
+              .addFormDataPart("file","page."+mime.substring(6),RequestBody.create(MediaType.parse(mime),bytes)).build();
+            Call upload=http.newCall(request(base,"/files").post(form).build());
+            generation=upload;
+            if(canceled)upload.cancel();
+            try(Response res=upload.execute()){
+                check(res);
+                JSONObject data=new JSONObject(res.body().string());
+                String id=data.getString("id");
+                long expires=data.getLong("expires_at")*1000L;
+                if(!id.matches("file-[A-Za-z0-9_-]+")||expires<=System.currentTimeMillis()+60000)throw new Exception("临时图片有效期异常");
+                refs.put(new JSONObject().put("id",id).put("expires",expires));
+                parts.put(i,new JSONObject().put("type","file").put("file_id",id));
+            }finally{generation=null;}
+        }
+        return refs;
+    }
     JSONObject talk(JSONObject p, Delta publish) throws Exception {
         boolean plus=ChatGPT.PROFILE.equals(p.optString("url"));
+        JSONArray pages=p.optBoolean("upload")?uploadPages(p):null;
         Request.Builder builder=plus?subscription.request("/responses"):request(endpoint(p),"/chat/completions");
         Request req=builder.header("Accept","text/event-stream").post(RequestBody.create(
             MediaType.parse("application/json; charset=utf-8"),p.getJSONObject("body").toString())).build();
@@ -131,7 +166,7 @@ final class ReaderApi {
             }
             answer.append(text); reason.append(thought);
             if (!done || answer.length()==0) throw new Exception("回答不完整，请重试或检查模型流式输出能力");
-            return new JSONObject().put("answer",answer.toString()).put("reason",reason.toString());
+            return new JSONObject().put("answer",answer.toString()).put("reason",reason.toString()).put("refs",pages);
         } finally { generation=null; }
     }
     JSONObject transfer(JSONObject pair,JSONObject data) throws Exception {

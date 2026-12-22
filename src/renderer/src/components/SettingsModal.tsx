@@ -1,3 +1,5 @@
+import {ReadingOptions} from '../../../shared/ReadingOptions'
+import {defaults as readingDefaults} from '../../../shared/reading'
 import { useEffect, useState } from 'react'
 import {
   Download,
@@ -593,6 +595,7 @@ export function SettingsModal({
             {update?.ready&&<button className="primary-button" onClick={()=>void window.margin.updates.action('install').then(setUpdate)}>立即安装并重启</button>}
           </div>
         </section>
+        <ReadingOptions value={settings.reading??readingDefaults} change={reading=>onChange({reading})}/>
         <HistorySettings
           projectId={conversation?.projectId ?? ''}
           projectTitle={conversation?.title ?? ''}

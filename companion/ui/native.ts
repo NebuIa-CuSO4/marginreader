@@ -1,7 +1,15 @@
+import { askNote, prior, instructions, type Memory, type Prefs } from '../../src/shared/reading'
 import type { Attachment } from '../../src/shared/api'
 import type { Turn } from '../../src/shared/handoff'
 export type Room = { id: string; type: 'room'; title: string; updated: number }
-export type Message = Turn & { id: string; type: 'turn'; room: string; order: number; reason?: string }
+export type Message = Turn & {
+  memory?: Memory
+  id: string
+  type: 'turn'
+  room: string
+  order: number
+  reason?: string
+}
 export type Entry = {
   id: string
   type: 'note' | 'todo' | 'word'
@@ -19,7 +27,14 @@ export type Profile = {
   vision: boolean
 }
 export type Choice = { id: 'choice'; type: 'choice'; profile: string; room: string }
-export type Item = Room | Message | Entry | Profile | Choice | { type: 'excluded'; id: string }
+export type Item =
+  | { type: 'reading'; id: 'reading'; prefs: Prefs }
+  | Room
+  | Message
+  | Entry
+  | Profile
+  | Choice
+  | { type: 'excluded'; id: string }
 export type Screen = {
   bubble?: boolean
   active: boolean
@@ -161,27 +176,30 @@ export function call<T = void>(op: string, data: object = {}, delta?: Delta): Pr
 }
 export function request(
   profile: Profile,
-  history: Turn[],
+  history: Message[],
   question: string,
   files: Attachment[],
   search: boolean,
+  prefs: Prefs,
 ) {
   const images = files.filter((f) => f.kind === 'image')
   const code = files
-    .map((f) => (f.kind === 'code' ? '【文件 ' + f.name + '】\n' + f.text + '\n【文件结束】' : ''))
+    .map((f) => (f.kind === 'code' ? '【代码文件 ' + f.name + '】\n' + f.text + '\n【文件结束】' : ''))
     .filter(Boolean)
-    .join('\n')
+    .join('\n\n')
   if (code.length > 48000 || question.length + code.length > 68000) throw Error('问题或代码过长，请拆分发送')
   if (images.length && !profile.vision) throw Error('当前模型只接收文字，请切换支持图片的模型')
   if (images.reduce((n, f) => n + f.dataUrl.length, 0) > 24000000) throw Error('图片合计过大')
-  const text = [question, code].filter(Boolean).join('\n\n')
-  const context = []
-  let remaining = 69500 - text.length
-  for (const turn of history.slice(-30).reverse()) {
-    remaining -= turn.question.length + turn.answer.length
-    if (remaining < 0) break
-    context.unshift({ role: 'user', content: turn.question }, { role: 'assistant', content: turn.answer })
-  }
+  const summarize = !!images.length && prefs.mode !== 'private'
+  const text = [question, code].filter(Boolean).join('\n\n') + (summarize ? askNote : '')
+  const cloud =
+    prefs.mode === 'continuous' &&
+    profile.url === deep &&
+    profile.model === 'deepseek-flash' &&
+    profile.vision
+  const scope = profile.id + '|' + profile.url
+  const context = prior(history, text, prefs, scope, cloud)
+  const reading = { text, scope, summarize, code: !!code }
   const content = images.length
     ? [{ type: 'text', text }, ...images.map((f) => ({ type: 'image_url', image_url: { url: f.dataUrl } }))]
     : text
@@ -194,18 +212,21 @@ export function request(
             ...images.map((f) => ({ type: 'input_image', image_url: f.dataUrl, detail: 'auto' })),
           ]
     return {
+      reading,
       url: 'chatgpt://subscription',
       body: {
         model: profile.model,
         stream: true,
         store: false,
-        instructions: '你是页边 Margin，中文阅读与学习助手。回答清晰准确，使用 Markdown 和 LaTeX。',
+        instructions: instructions,
         input: [...context, { role: 'user', content: current }],
         ...(search ? { tools: [{ type: 'web_search' }], tool_choice: { type: 'web_search' } } : {}),
       },
     }
   }
   return {
+    reading,
+    upload: cloud && images.length > 0,
     url: profile.url,
     body: {
       model: profile.model,
@@ -213,7 +234,7 @@ export function request(
       messages: [
         {
           role: 'system',
-          content: '你是页边 Margin，中文阅读与学习助手。回答清晰准确，使用 Markdown 和 LaTeX。',
+          content: instructions,
         },
         ...context,
         { role: 'user', content },

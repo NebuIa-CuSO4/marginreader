@@ -1,3 +1,5 @@
+import {askNote,defaults as readingDefaults,remember,visible} from '../shared/reading'
+import {uploadPages} from './pageFiles'
 import {startUpdates} from './updates'
 import { SyncHub } from './syncHub'
 import { validatePacket, type Handoff } from '../shared/handoff'
@@ -527,6 +529,8 @@ function registerIpc(): void {
         const displayText = input.displayText?.trim() || text
         const model = conversation.model || provider.defaultModel
         const settings = db.getSettings()
+        const prefs=settings.reading??readingDefaults
+        const archive=settings.archiveRequestImages&&prefs.mode!=='private'
         const attachments = input.attachments ?? []
         const images = input.imageDataUrl ? [input.imageDataUrl] : []
         const files: string[] = []
@@ -545,7 +549,7 @@ function registerIpc(): void {
             images.push(await tablet.capture(settings.tabletQuality, controller.signal))
             screenContextApplied = true
           } else {
-            const screen = await capture.captureForContext(!vision, settings.archiveRequestImages)
+            const screen = await capture.captureForContext(!vision, archive)
             if (screen.imageDataUrl) images.push(screen.imageDataUrl)
             if (screen.text) recognized.push(screen.text)
             screenContextApplied = Boolean(screen.imageDataUrl || screen.text)
@@ -566,21 +570,25 @@ function registerIpc(): void {
         const prompt = [text, ...files].join('\n\n')
         if (attachments.length && prompt.length + ocrText.length > 68000) throw new Error('附件与问题过长，请分次发送。')
         const requestId = newRequestId()
+        const scope=provider.id+'|'+provider.baseUrl
+        const cloud=prefs.mode==='continuous'&&vision&&isOfficialDeepSeek(provider)&&model==='deepseek-flash'
+        const summarize=vision&&images.length>0&&prefs.mode!=='private'
+        const history=db.listContextMessages(input.projectId,true)
         const { built, log } = buildRequest(
           input.projectId,
           assistantId,
           requestId,
           project.title,
-          db.listContextMessages(input.projectId),
-          prompt,
+          history,
+          prompt+(summarize?askNote:""),
           displayText,
           images,
           screenContextApplied,
           ocrText,
           { id: provider.id, name: provider.name, supportsVision: vision },
-          model
+          model, {prefs,scope,cloud}
         )
-        if (files.length) {
+        if (files.length || built.ocrApplied || summarize) {
           // Keep source files out of the request log, including its structured message copy.
           log.apiText = displayText
           const last = log.request.at(-1)
@@ -589,7 +597,7 @@ function registerIpc(): void {
             else for (const part of last.parts ?? []) if (part.type === 'text') part.text = displayText
           }
         }
-        if (!settings.archiveRequestImages) log.images = []
+        if (!archive) log.images = []
         if (built.imageOmitted) {
           await writeRequestLog(getRequestLogDir(), { ...log, error: '模型不支持图片，且 OCR 没有识别出文字' })
           return {
@@ -599,7 +607,8 @@ function registerIpc(): void {
           }
         }
         log.webSearch = webSearch
-        const apiMessages = built.messages
+        const apiMessages=built.messages
+        const current=apiMessages.at(-1)!
         const userMessage: ChatMessage = {
           id: input.userId || randomUUID(),
           projectId: input.projectId,
@@ -661,6 +670,8 @@ function registerIpc(): void {
           } satisfies StreamEvent)
         }
         try {
+          const refs=cloud&&images.length?await uploadPages(images,apiKey,controller.signal):undefined
+          if(refs) current.content=[{type:'text',text:built.apiText},...refs.map(r=>({type:'file' as const,file_id:r.id}))]
           const result = await streamChat(
             provider,
             apiKey,
@@ -668,7 +679,7 @@ function registerIpc(): void {
             apiMessages,
             controller.signal,
             (value) => {
-              content = value
+              content = summarize?visible(value):value
               emitDelta()
             },
             (value) => {
@@ -678,6 +689,9 @@ function registerIpc(): void {
             webSearch,
             (status) => { log.searchStatus = status; emitDelta() }
           )
+          const saved=remember(prefs,scope,result.content,built.apiText,!!files.length,built.ocrApplied,summarize,refs)
+          if(saved.memory)db.saveReading(userMessage.id,saved.memory)
+          result.content=saved.answer
           db.updateMessage(userMessage.id, displayText, 'complete')
           db.updateMessage(
             assistantId,

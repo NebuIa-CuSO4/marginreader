@@ -197,6 +197,7 @@ export interface Settings {
   autoScreenContext: boolean
   screenDevice?: 'desktop' | 'tablet'
   tabletQuality?: number
+  reading?: import('./reading').Prefs
   archiveRequestImages: boolean
   launchAtLogin: boolean
   activeProjectId: string

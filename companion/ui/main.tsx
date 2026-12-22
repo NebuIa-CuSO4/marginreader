@@ -1,3 +1,5 @@
+import { ReadingOptions } from '../../src/shared/ReadingOptions'
+import { defaults as readingDefaults, visible, remember, type Ref } from '../../src/shared/reading'
 import { SyncPeer, type Frame } from '../../src/shared/sync'
 import React, { useState, useRef, useEffect } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -82,6 +84,8 @@ function App() {
   const pinned = useRef(true)
   const drafts = useRef(new Map<string, { text: string; files: Attachment[] }>())
   const canceled = useRef(false)
+  const setting = items.find((v) => v.type === 'reading')
+  const prefs = setting?.type === 'reading' ? setting.prefs : readingDefaults
   const rooms = items.filter((v): v is Room => v.type === 'room').sort((a, b) => b.updated - a.updated)
   const room = rooms.find((r) => r.id === active)
   const history = items
@@ -166,15 +170,13 @@ function App() {
               common = 0
             }
             put.push(
-              ...next.turns
-                .slice(common)
-                .map((v, i): Message => ({
-                  ...v,
-                  type: 'turn',
-                  room: next.id,
-                  order: common + i,
-                  id: uuid(),
-                })),
+              ...next.turns.slice(common).map((v, i): Message => ({
+                ...v,
+                type: 'turn',
+                room: next.id,
+                order: common + i,
+                id: uuid(),
+              })),
             )
             await write(put, [], true)
           } finally {
@@ -352,10 +354,26 @@ function App() {
         attached.push({ kind: 'image', name: '课本', dataUrl: await call<string>('split') })
       }
       if (canceled.current) throw Error('已停止')
-      const result = await call<{ answer: string; reason: string }>(
+      const { reading, ...payload } = request(profile, history, question, attached, search, prefs)
+      let partial = ''
+      const result = await call<{ answer: string; reason: string; refs?: Ref[] }>(
         'chat',
-        request(profile, history, question, attached, search),
-        (a, b) => setStream((v) => (v ? { ...v, answer: v.answer + a, reason: v.reason + b } : v)),
+        payload,
+        (a, b) => {
+          partial += a
+          const answer = reading.summarize ? visible(partial) : partial
+          setStream((v) => (v ? { ...v, answer, reason: v.reason + b } : v))
+        },
+      )
+      const saved = remember(
+        prefs,
+        reading.scope,
+        result.answer,
+        reading.text,
+        reading.code,
+        false,
+        reading.summarize,
+        result.refs,
       )
       if (canceled.current) throw Error('已停止')
       const updated: Room = {
@@ -373,7 +391,8 @@ function App() {
           order: history.length,
           question: shown,
           model: profile.model,
-          ...result,
+          reason: result.reason,
+          ...saved,
         },
         { type: 'choice', id: 'choice', room: active, profile: provider },
       ])
@@ -828,6 +847,13 @@ function App() {
                       </article>
                     ))}
                 </>
+              )}
+              {panel === '设置' && (
+                <ReadingOptions
+                  value={prefs}
+                  disabled={blocked}
+                  change={(next) => void run(() => write([{ type: 'reading', id: 'reading', prefs: next }]))}
+                />
               )}
               {panel === '设置' && (
                 <Preferences

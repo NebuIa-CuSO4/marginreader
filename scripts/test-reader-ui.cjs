@@ -68,7 +68,14 @@ const fs = require('fs'),
           window.url = params.url
           window.body = params.body
           window.receive(-1, [id, '流式输出', '思考'])
-          send({ answer: '**公式** $x^2$。', reason: '推理' })
+          send({
+            answer:
+              '**公式** $x^2$。' +
+              (JSON.stringify(params.body).includes('[[MARGIN_PAGE]]')
+                ? '\n[[MARGIN_PAGE]] 测试教材摘要'
+                : ''),
+            reason: '推理',
+          })
         } else if (op === 'status')
           send({ active: true, local: true, ready: true, host: '127.0.0.1', split: true })
         else if (op === 'split')
@@ -102,6 +109,15 @@ const fs = require('fs'),
     }
     await page.setViewportSize({ width: 430, height: 760 })
     await b('配置 API').click()
+    const menu = page.getByLabel('阅读模式')
+    assert.equal(await menu.inputValue(), 'balanced')
+    for (const mode of ['continuous', 'private', 'balanced']) {
+      await menu.selectOption(mode)
+      await page.waitForFunction(
+        (m) => JSON.parse(localStorage.items || '[]').find((r) => r.type === 'reading')?.prefs.mode === m,
+        mode,
+      )
+    }
     await page.locator('input[type=password]').fill('demo')
     await b('保存并使用').click()
     await page.locator('.drawer').waitFor({ state: 'hidden' })
@@ -114,6 +130,8 @@ const fs = require('fs'),
     await page.locator('.katex').first().waitFor()
     assert.equal(await page.evaluate(() => window.body.messages.at(-1).content.length), 2)
     assert(!(await page.evaluate(() => localStorage.items.includes('import type'))))
+    assert.equal(await page.evaluate(() => document.body.innerText.includes('测试教材摘要')), false)
+    assert.equal(await page.evaluate(() => localStorage.items.includes('测试教材摘要')), true)
     await b('存笔记').click()
     await page.waitForTimeout(150)
     await page.reload()
@@ -125,6 +143,7 @@ const fs = require('fs'),
     await page.locator('button[title=发送]').click()
     await page.locator('.history article').nth(1).locator('.katex').waitFor()
     assert.equal(await page.evaluate(() => window.body.messages.length), 4)
+    assert.ok(await page.evaluate(() => window.body.messages[2].content.includes('测试教材摘要')))
     await page.setViewportSize({ width: 1080, height: 700 })
     await page.locator('aside [title=待办]').click()
     await page.locator('.drawer textarea').fill('复习')
@@ -145,6 +164,7 @@ const fs = require('fs'),
     )
     assert.equal(await page.evaluate(() => window.url), 'chatgpt://subscription')
     assert.equal(await page.evaluate(() => window.body.input.length), 5)
+    assert.equal(await page.evaluate(() => JSON.stringify(window.body).includes('测试教材摘要')), false)
     await page.locator('button[title=同步所有会话]').click()
     await page.waitForFunction(() => window.frames.some((f) => f.op === 'index' && !f.id))
     assert.equal(err.length, 0)

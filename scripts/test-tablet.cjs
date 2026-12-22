@@ -246,3 +246,89 @@ test('signed releases reject tampering and downgrades', { skip: !process.env.MAR
     assert.equal(require('crypto').createHash('sha256').update(file).digest('hex'), data[name].sha256)
   }
 })
+
+test('reading memory is scoped, opt-in for code, and never synced', async (t) => {
+  const { remember, prior, defaults, askNote, visible } = source(
+    path.join(__dirname, '../src/shared/reading.ts'),
+  )
+  const { AppDatabase } = source(path.join(__dirname, '../src/main/database.ts'))
+  const db = new AppDatabase(':memory:')
+  t.after(() => db.close())
+  const scope = 'deep'
+  const id = require('crypto').randomUUID()
+  const raw = '结果\n[[MARGIN_PAGE]] 教材摘要'
+  const saved = remember(defaults, scope, raw, '源代码', true, false, true)
+  assert.equal(visible(raw), '结果')
+  assert.equal(saved.answer, '结果')
+  assert.equal(saved.memory.text, undefined)
+  const turn = { question: '解释', answer: saved.answer, model: 'm' }
+  db.acceptHandoff({ id, title: '课本', turns: [turn] })
+  db.saveReading(db.listContextMessages(id)[0].id, saved.memory)
+  assert.equal(db.listContextMessages(id, true)[0].memory.note, '教材摘要')
+  assert.ok(!JSON.stringify(db.snapshot(id)).includes('教材摘要'))
+  assert.ok(!JSON.stringify(db.exportAll()).includes('教材摘要'))
+  const history = [{ ...turn, ...saved }]
+  assert.equal(prior(history, '?', defaults, scope, false)[1].content, raw)
+  assert.equal(prior(history, '?', defaults, 'other', false)[1].content, '结果')
+  assert.equal(prior(history, '?', { ...defaults, mode: 'private' }, scope, false)[1].content, '结果')
+  const code = remember({ ...defaults, keepCode: true }, scope, 'A', '代码', true, false, false)
+  assert.equal(prior([{ ...turn, ...code }], '?', defaults, scope, false)[0].content, turn.question)
+  const prefs = { mode: 'continuous', keepCode: false }
+  const page = remember(prefs, scope, raw, '解释' + askNote, false, false, true, [
+    { id: 'file-api-example', expires: 3600000 },
+  ])
+  const next = (now) => prior([{ ...turn, ...page }], '?', prefs, scope, true, now)
+  assert.equal(next(1)[0].content[1].file_id, 'file-api-example')
+  assert.equal(next(3590000)[0].content, '解释')
+  assert.equal(next(3590000)[1].content, raw)
+  const ocr = remember(defaults, scope, 'A', '原文', false, true, false)
+  assert.equal(prior([{ ...turn, ...ocr }], '?', defaults, scope, false)[0].content, '原文')
+  const turns = Array.from({ length: 32 }, (_, i) => ({ ...turn, question: 'Q' + i }))
+  assert.deepEqual(
+    prior(turns.slice(0, 31), '?', defaults, scope, false),
+    prior(turns, '?', defaults, scope, false).slice(0, -2),
+  )
+})
+
+test('temporary files use explicit server expiry and fixed origin', async (t) => {
+  const { uploadPages } = source(path.join(__dirname, '../src/main/pageFiles.ts'))
+  t.mock.method(global, 'fetch', async (url, { body, redirect }) => {
+    assert.equal(url, 'https://api.deepseek.com/files')
+    assert.equal(redirect, 'error')
+    assert.equal(body.get('expires_after[seconds]'), '3600')
+    assert.equal(body.get('expires_after[anchor]'), 'created_at')
+    assert.equal(body.get('purpose'), 'user_data')
+    return Response.json({ id: 'file-api-demo', expires_at: Math.floor(Date.now() / 1000) + 3600 })
+  })
+  const refs = await uploadPages(['data:image/png;base64,AA=='], 'demo', new AbortController().signal)
+  assert.equal(refs[0].id, 'file-api-demo')
+})
+
+test('desktop request restores local text without copying it into the log', () => {
+  const { buildRequest } = source(path.join(__dirname, '../src/main/requestLog.ts'))
+  const { defaults } = source(path.join(__dirname, '../src/shared/reading.ts'))
+  const history = [
+    { role: 'user', content: '之前的题', memory: { scope: 'd', text: 'OCR-PRIVATE' } },
+    { role: 'assistant', content: '解答' },
+  ]
+  const run = (title) =>
+    buildRequest(
+      'id',
+      'aid',
+      'rid',
+      title,
+      history,
+      '追问',
+      '追问',
+      [],
+      false,
+      '',
+      { id: 'd', name: 'DeepSeek', supportsVision: true },
+      'deepseek-flash',
+      { prefs: defaults, scope: 'd', cloud: false },
+    )
+  const { built, log } = run('数学')
+  assert.deepEqual(built.messages, run('改名').built.messages)
+  assert.equal(built.messages[1].content, 'OCR-PRIVATE')
+  assert.ok(!JSON.stringify(log).includes('OCR-PRIVATE'))
+})

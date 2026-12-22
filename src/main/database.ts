@@ -195,6 +195,7 @@ export class AppDatabase {
     const messageColumns = this.db.prepare('PRAGMA table_info(messages)').all() as unknown as Array<{
       name: string
     }>
+    if (!messageColumns.some(column=>column.name==='reading_memory')) this.db.exec('ALTER TABLE messages ADD COLUMN reading_memory TEXT')
     if (!messageColumns.some((column) => column.name === 'reasoning')) {
       this.db.exec("ALTER TABLE messages ADD COLUMN reasoning TEXT NOT NULL DEFAULT ''")
     }
@@ -694,17 +695,22 @@ export class AppDatabase {
     }
   }
 
-  listContextMessages(projectId: string): ChatMessage[] {
+  saveReading(id:string,memory:import('../shared/reading').Memory) {
+    this.db.prepare('UPDATE messages SET reading_memory=? WHERE id=?').run(JSON.stringify(memory),id)
+  }
+
+  listContextMessages(projectId: string, includeMemory=false): (ChatMessage & {memory?:import('../shared/reading').Memory})[] {
     const rows = this.db
       .prepare(
-        `SELECT * FROM messages
+        `SELECT id,project_id,role,content,status,model,created_at,conversation_id
+         ${includeMemory?',reading_memory':''} FROM messages
          WHERE project_id = ? AND status = 'complete'
            AND role IN ('user', 'assistant')
            AND TRIM(content) <> ''
          ORDER BY created_at ASC, id ASC`
       )
       .all(projectId) as unknown as Array<Record<string, unknown>>
-    const messages = rows.map((row) => this.mapMessage(row))
+    const messages = rows.map(row => ({...this.mapMessage(row),...(includeMemory && row.reading_memory ? {memory:JSON.parse(String(row.reading_memory))}: {})}))
     const context: ChatMessage[] = []
     for (let index = 0; index < messages.length; index += 1) {
       const message = messages[index]
