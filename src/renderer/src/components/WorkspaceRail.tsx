@@ -1,9 +1,11 @@
+import type { TabletState } from '../../../shared/api'
+import type { Settings as AppSettings } from '../../../shared/types'
 import { useEffect, useState } from 'react'
-import { BookOpen, Check, ClipboardList, FileUp, Pencil, Pin, PinOff, Plus, RefreshCw, Settings, Trash2, Wallet, X } from 'lucide-react'
+import { BookOpen, Check, ClipboardList, FileUp, Pencil, Pin, PinOff, Plus, RefreshCw, Settings, Tablet, Trash2, Wallet, X } from 'lucide-react'
 import { isOfficialDeepSeek } from '../../../shared/types'
-import type { ApiProvider, CodexQuota, DeepSeekQuota, DeepSeekUsageReport, Project, QuotaWindow, TodoItem } from '../../../shared/types'
+import type { ApiProvider, CodexQuota, DeepSeekQuota, DeepSeekUsageReport, DeepSeekUsageSync, Project, QuotaWindow, TodoItem } from '../../../shared/types'
 
-export type RailPanel = 'conversations' | 'todos' | 'quota'
+export type RailPanel = 'conversations' | 'todos' | 'quota' | 'devices'
 
 interface WorkspaceRailProps {
   panel: RailPanel | null
@@ -14,6 +16,8 @@ interface WorkspaceRailProps {
 }
 
 interface WorkspacePanelProps {
+  settings: AppSettings
+  updateSettings: (patch: Partial<AppSettings>) => Promise<void>
   panel: RailPanel | null
   onPanelChange: (panel: RailPanel | null) => void
   projects: Project[]
@@ -25,10 +29,18 @@ interface WorkspacePanelProps {
   activeProvider: ApiProvider | null
 }
 
-const panelTitles: Record<RailPanel, string> = { conversations: '会话', todos: '待办事项', quota: '余额与额度' }
+const panelTitles: Record<RailPanel, string> = { conversations: '会话', todos: '待办事项', quota: '余额与额度', devices: '连接设备' }
 
 export function WorkspaceRail(props: WorkspaceRailProps): React.JSX.Element {
   const { panel, onPanelChange } = props
+  const [sharing, setSharing] = useState(false)
+  const [online, setOnline] = useState(false)
+  const [syncing, setSyncing] = useState(false)
+  useEffect(() => {
+    const update = (s: TabletState) => {setSharing(s.sharing); setOnline(Boolean(s.syncDevices?.length))}
+    void window.margin.tablet.state().then(update)
+    return window.margin.tablet.onState(update)
+  }, [])
   function toggle(next: RailPanel): void {
     onPanelChange(panel === next ? null : next)
   }
@@ -47,6 +59,13 @@ export function WorkspaceRail(props: WorkspaceRailProps): React.JSX.Element {
         title="待办事项" aria-label="待办事项" aria-expanded={panel === 'todos'} aria-controls={panel === 'todos' ? 'workspace-panel' : undefined} onClick={() => toggle('todos')}>
         <ClipboardList size={17} />
       </button>
+      <button type="button" className={`icon-button ${panel === 'devices' ? 'active' : ''}`}
+        title={sharing ? '平板正在共享，点击管理' : '连接设备'} aria-label="连接设备"  aria-expanded={panel === 'devices'} onClick={() => toggle('devices')}>
+        <Tablet size={17} color={sharing ? '#16a075' : undefined} />
+      </button>
+      {online && <button type="button" className="icon-button" title={syncing?'已请求同步':'同步所有会话'} aria-label="同步所有会话"
+        disabled={syncing} onClick={()=>{setSyncing(true); void window.margin.tablet.sync().finally(()=>setTimeout(()=>setSyncing(false),1000))}}>
+        {syncing?<Check size={17}/>:<RefreshCw size={17}/>}</button>}
       <button type="button" className={`icon-button rail-conversations ${panel === 'conversations' ? 'active' : ''}`}
         title="切换会话" aria-label="切换会话" aria-expanded={panel === 'conversations'} aria-controls={panel === 'conversations' ? 'workspace-panel' : undefined} onClick={() => toggle('conversations')}>
         <BookOpen size={17} />
@@ -74,6 +93,7 @@ export function WorkspacePanel(props: WorkspacePanelProps): React.JSX.Element | 
       </header>
       {panel === 'conversations' && <ConversationList {...props} />}
       {panel === 'todos' && <TodoList />}
+      {panel === 'devices' && <Devices {...props} />}
       {panel === 'quota' && <QuotaPanel providers={props.providers} activeProvider={props.activeProvider} />}
     </aside>
   )
@@ -222,39 +242,60 @@ function TodoList(): React.JSX.Element {
   )
 }
 
-function formatDeepSeekCost({ balances, today }: DeepSeekQuota): string {
-  if (today.requests > 0 && today.requests === today.unpricedRequests) return '暂无可估价记录'
-  const currency = balances.some((balance) => balance.currency === 'USD') &&
-    !balances.some((balance) => balance.currency === 'CNY') ? 'USD' : 'CNY'
-  const { min, max } = today.estimatedCost[currency]
-  const formatter = new Intl.NumberFormat('zh-CN', { style: 'currency', currency, maximumFractionDigits: 9 })
-  const lower = formatter.format(min)
-  const upper = formatter.format(max)
-  return lower === upper ? lower : `${lower} – ${upper}`
-}
-
 function DeepSeekUsage({ providerId }: { providerId: string }): React.JSX.Element {
   const [report, setReport] = useState<DeepSeekUsageReport | null>(null)
   const [date, setDate] = useState('')
-  const [loading, setLoading] = useState(true)
-  const [importing, setImporting] = useState(false)
+  const [sync, setSync] = useState<DeepSeekUsageSync>({ status: 'sign-in' })
+  const [busy, setBusy] = useState<'sync' | 'sign-in' | 'disconnect' | 'import' | null>('sync')
+  const [useImport, setUseImport] = useState(false)
   const [error, setError] = useState('')
-  const day = report?.days.find((item) => item.date === date) ?? report?.days[0]
+  const online = sync.status === 'ready' && !useImport ? sync : null
+  const imported = !online ? report?.days.find((item) => item.date === date) ?? report?.days[0] : undefined
+  const day = online?.day ?? imported
+  const linked = sync.status === 'ready' || (sync.status === 'error' && sync.linked)
+  const expired = sync.status === 'sign-in' && sync.expired
 
   useEffect(() => {
     let alive = true
-    void window.margin.quota.deepSeekUsage(providerId).then((saved) => {
-      if (alive) setReport(saved)
-    }, () => {
-      if (alive) setError('无法读取已导入的 DeepSeek 用量。')
-    }).finally(() => {
-      if (alive) setLoading(false)
+    const quota = window.margin.quota
+    void Promise.allSettled([quota.deepSeekUsage(providerId), quota.syncDeepSeekUsage(providerId)]).then(([saved, result]) => {
+      if (!alive) return
+      if (saved.status === 'fulfilled') setReport(saved.value)
+      else setError('无法读取已导入的 DeepSeek 用量。')
+      if (result.status === 'fulfilled') setSync(result.value)
+      else setError('无法同步 DeepSeek 官方用量。')
+      setBusy(null)
     })
     return () => { alive = false }
   }, [providerId])
 
+  async function updateUsage(action: 'sync' | 'sign-in' | 'disconnect'): Promise<void> {
+    setBusy(action)
+    setError('')
+    try {
+      const quota = window.margin.quota
+      if (action === 'disconnect') {
+        await quota.disconnectDeepSeekUsage(providerId)
+        setSync({ status: 'sign-in' })
+        return
+      }
+      const result = await (action === 'sign-in' ? quota.signInDeepSeekUsage(providerId) : quota.syncDeepSeekUsage(providerId))
+      if (result.status === 'cancelled') return
+      if (result.status === 'error' && sync.status === 'ready') {
+        setError(result.message)
+        return
+      }
+      setSync(result)
+      if (result.status === 'ready') setUseImport(false)
+    } catch {
+      setError('无法更新 DeepSeek 官方用量，请重试。')
+    } finally {
+      setBusy(null)
+    }
+  }
+
   async function selectExport(): Promise<void> {
-    setImporting(true)
+    setBusy('import')
     setError('')
     try {
       const result = await window.margin.quota.importDeepSeekUsage(providerId)
@@ -262,35 +303,50 @@ function DeepSeekUsage({ providerId }: { providerId: string }): React.JSX.Elemen
       if (result.ok && result.data) {
         setReport(result.data)
         setDate('')
+        setUseImport(true)
       }
     } catch {
       setError('无法导入 DeepSeek 用量，请重试。')
     } finally {
-      setImporting(false)
+      setBusy(null)
     }
   }
 
   return (
     <>
-      {day && report && <label className="rail-quota-date">
+      {imported && report && <label className="rail-quota-date">
         {report.dateBasis === 'UTC' ? '统计日期（UTC）' : '统计日期'}
-        <select value={day.date} onChange={(event) => setDate(event.target.value)}>
+        <select value={imported.date} onChange={(event) => setDate(event.target.value)}>
           {report.days.map((item) => <option key={item.date} value={item.date}>{item.date}</option>)}
         </select>
       </label>}
+      {online && <p className="rail-empty">{online.day.date} · 本地时区 · 同步于 {new Date(online.syncedAt).toLocaleString('zh-CN')}</p>}
       <dl className="rail-quota-details" aria-live="polite">
         <div><dt>API 消费金额 · DeepSeek 官方</dt><dd>{day?.costs.length
-          ? day.costs.map(({ currency, total }) => <span key={currency}>{currency} {total}</span>) : '—'}</dd></div>
+          ? day.costs.map(({ currency, total }) => <span key={currency}>{currency} {total}</span>)
+          : online ? '无扣费记录' : '—'}</dd></div>
         <div><dt>输入 Token 缓存命中率</dt><dd>{day?.cacheHitRate != null
           ? day.cacheHitRate.toLocaleString('zh-CN', { style: 'percent', maximumFractionDigits: 2 }) : '—'}</dd></div>
       </dl>
-      <p className="rail-empty">{report
-        ? `账户用量 · 导入于 ${new Date(report.importedAt).toLocaleString('zh-CN')}`
-        : '在官网「用量信息」导出当前账户的 ZIP 后导入。'}</p>
-      <button type="button" className="soft-button" disabled={loading || importing} onClick={() => void selectExport()}>
-        <FileUp size={14} /> {importing ? '导入中…' : '导入官方用量 ZIP'}
+      {imported && report && <p className="rail-empty">账户用量 · 导入于 {new Date(report.importedAt).toLocaleString('zh-CN')}</p>}
+      {!linked && !busy && <p className="rail-empty">{expired
+        ? 'DeepSeek 网页登录已过期，请重新登录。'
+        : '请登录与当前 API Key 对应的 DeepSeek 开放平台账户。'}</p>}
+      {!linked && <button type="button" className="soft-button" disabled={Boolean(busy)}
+        onClick={() => void updateUsage('sign-in')}>
+        {busy === 'sign-in' ? '等待网页登录…' : expired ? '重新登录 DeepSeek' : '登录 DeepSeek 自动同步'}
+      </button>}
+      {(linked || busy === 'sync') && <button type="button" className="soft-button"
+        disabled={Boolean(busy)} onClick={() => void updateUsage('sync')}>
+        <RefreshCw size={14} /> {busy === 'sync' ? '同步中…' : '刷新官方用量'}
+      </button>}
+      {(linked || expired) && <button type="button" className="soft-button"
+        disabled={Boolean(busy)} onClick={() => void updateUsage('disconnect')}>断开网页登录</button>}
+      <button type="button" className="soft-button" disabled={Boolean(busy)} onClick={() => void selectExport()}>
+        <FileUp size={14} /> {busy === 'import' ? '导入中…' : '导入官方用量 ZIP'}
       </button>
-      {error && <p className="form-error" role="alert">{error}</p>}
+      {(error || sync.status === 'error') &&
+        <p className="form-error" role="alert">{error || (sync.status === 'error' && sync.message)}</p>}
       <a href="https://platform.deepseek.com/usage" target="_blank" rel="noreferrer">打开 DeepSeek 用量页</a>
     </>
   )
@@ -363,17 +419,6 @@ function QuotaPanel({ providers, activeProvider }: { providers: ApiProvider[]; a
             </dl>
             {(error || deepSeek?.balanceError) && <p className="form-error" role="alert">{error || deepSeek?.balanceError}</p>}
             <DeepSeekUsage key={selectedProvider.id} providerId={selectedProvider.id} />
-            <dl className="rail-quota-details" aria-live="polite">
-              <div>
-                <dt>今日消耗金额 · Margin 估算</dt>
-                <dd>{deepSeek ? formatDeepSeekCost(deepSeek) : '—'}</dd>
-                {deepSeek && <small>{deepSeek.today.tokens.toLocaleString()} tokens</small>}
-              </div>
-            </dl>
-            {deepSeek && <p className="rail-empty">
-              {deepSeek.today.requests} 次有用量记录的请求 · 北京时间
-              {deepSeek.today.unpricedRequests > 0 && ` · ${deepSeek.today.unpricedRequests} 次缺少计费信息`}
-            </p>}
           </>
         ) : (
           <>
@@ -401,6 +446,82 @@ function QuotaRow({ label, value }: { label: string; value?: QuotaWindow | null 
       <dt>{label}</dt>
       <dd>{value ? `${value.remaining.toLocaleString(undefined, { maximumFractionDigits: 1 })}%` : '—'}</dd>
       {value?.resetsAt && <small>重置于 {new Date(value.resetsAt).toLocaleString('zh-CN')}</small>}
+    </div>
+  )
+}
+
+function Devices({ settings, updateSettings }: WorkspacePanelProps): React.JSX.Element {
+  const [state, setState] = useState<TabletState>()
+  const [busy, setBusy] = useState(false)
+  const [preview, setPreview] = useState('')
+  const [reveal, setReveal] = useState(false)
+  const [error, setError] = useState('')
+  const tablet = window.margin.tablet
+  const source = settings.autoScreenContext ? settings.screenDevice ?? 'desktop' : 'off'
+
+  useEffect(() => {
+    const off = tablet.onState((next) => {
+      setState(next)
+      if (!next.sharing) setPreview('')
+    })
+    void tablet.state().then(setState)
+    return off
+  }, [tablet])
+
+  async function run(operation: () => Promise<unknown>): Promise<void> {
+    setBusy(true)
+    setError('')
+    try {
+      await operation()
+    } catch (e) {
+      setError(errorText(e).replace(/^.*Error: /, ''))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="workspace-panel-scroll devices">
+      <label>自动截图来源
+        <select value={source} onChange={(e) => void updateSettings({
+          autoScreenContext: e.target.value !== 'off',
+          screenDevice: e.target.value === 'tablet' ? 'tablet' : 'desktop'
+        })}>
+          <option value="desktop">电脑屏幕</option>
+          <option value="tablet">平板屏幕</option>
+          <option value="off">关闭自动截图</option>
+        </select>
+      </label>
+      <label>平板画质
+        <select value={settings.tabletQuality ?? 1920} onChange={(e) => void updateSettings({ tabletQuality: Number(e.target.value) })}>
+          <option value={1280}>极速 · 1280 px</option>
+          <option value={1920}>均衡 · 1920 px</option>
+          <option value={0}>高清 · 原始尺寸</option>
+        </select>
+      </label>
+      <strong role="status">{state?.sharing ? '平板正在共享' : state?.connected ? '已连接，等待共享' : state?.active ? (state.syncDevices?.length?'同步已连接':'等待设备连接') : '平板未连接'}</strong>
+      {!state?.active && <button className="soft-button" disabled={busy} onClick={() => void run(async () => {
+        setState(await tablet.start())
+        await updateSettings({ screenDevice: 'tablet', autoScreenContext: true })
+      })}>连接平板并切换来源</button>}
+      {!state?.active && <button className="soft-button" disabled={busy} onClick={() => void run(() => tablet.start())}>开启会话同步与接续</button>}
+      {!!state?.syncDevices?.length && <div role="status">同步在线 · {state.syncDevices.join('、')}<br/>{state.syncStatus}</div>}
+      {state?.active && <small>移动端「电脑」中可启用事件同步，首次连接请核对设备码。无需录屏。手动接续仍逐次确认。</small>}
+      {state?.active && !state.connected && <>
+        <label>电脑局域网地址
+          <select disabled={busy} value={state.address} onChange={(e) => void run(() => tablet.start(e.target.value))}>
+            {state.addresses.map((ip) => <option key={ip}>{ip}</option>)}
+          </select>
+        </label>
+        {state.qr && (source === 'tablet' || reveal ? <img src={state.qr} alt="设备配对二维码" /> :
+          <button className="soft-button" onClick={() => setReveal(true)}>显示配对二维码</button>)}
+        <small>在同一网络用平板 Margin 的「电脑」扫码配对或重连。请勿分享配对码。</small>
+      </>}
+      {state?.sharing && <button className="soft-button" disabled={busy} onClick={() => void run(async () => setPreview(await tablet.preview()))}>预览平板画面</button>}
+      {preview && <img src={preview} alt="平板画面" />}
+      {state?.active && <button className="soft-button" disabled={busy} onClick={() => void run(() => tablet.stop(false))}>断开连接</button>}
+      <button className="soft-button" disabled={busy} onClick={() => void run(() => tablet.stop(true))}>忘记配对</button>
+      {error && <p className="form-error" role="alert">{error}</p>}
     </div>
   )
 }

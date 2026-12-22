@@ -1,0 +1,248 @@
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const { once } = require('node:events')
+const os = require('node:os')
+const fs = require('node:fs')
+const path = require('node:path')
+const { X509Certificate } = require('node:crypto')
+const { WebSocket } = require('ws')
+const ts = require('typescript')
+
+function loadBridge() {
+  const src = fs.readFileSync(path.join(__dirname, '../src/main/tablet.ts'), 'utf8')
+  const js = ts.transpileModule(src, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+      esModuleInterop: true,
+    },
+  }).outputText
+  const out = {}
+  new Function('exports', 'require', js)(out, (name) =>
+    name === 'node:os'
+      ? {
+          networkInterfaces: () => ({ WLAN: [{ family: 'IPv4', address: '127.0.0.1' }] }),
+        }
+      : require(name),
+  )
+  return out.TabletBridge
+}
+
+test('tablet pairing, authenticated capture, abort, reconnect, forget', { timeout: 12000 }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'margin-test-'))
+  const Bridge = loadBridge()
+  const bridge = new Bridge(
+    dir,
+    { encryptString: Buffer.from, decryptString: (b) => b.toString() },
+    () => {},
+  )
+  t.after(() => {
+    bridge.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  const state = await bridge.start()
+  assert.match(state.qr, /^data:image\/png/)
+  const file = path.join(dir, 'tablet-pairing.bin')
+  const pair = JSON.parse(fs.readFileSync(file, 'utf8'))
+  const open = (token) =>
+    new WebSocket('wss://127.0.0.1:38761/screen', {
+      ca: pair.cert,
+      checkServerIdentity: (_, cert) => {
+        assert.equal(cert.fingerprint256, new X509Certificate(pair.cert).fingerprint256)
+      },
+      headers: { Authorization: 'Bearer ' + token },
+    })
+  await once(open('wrong'), 'error')
+  assert.equal(bridge.state().connected, false)
+  const ws = open(pair.secret)
+  await once(ws, 'open')
+  assert.equal(bridge.state().qr, undefined)
+  await assert.rejects(bridge.capture())
+  ws.send('ready')
+  for (let i = 0; i < 100 && !bridge.state().sharing; i++) await new Promise((r) => setTimeout(r, 10))
+  for (const size of [0, 1280, 1920]) {
+    const pending = bridge.capture(size)
+    const [cmd] = await once(ws, 'message')
+    assert.equal(cmd.toString().slice(16), ':' + size)
+    ws.send(Buffer.concat([cmd.subarray(0, 16), Buffer.from([255, 216, 255, 217])]))
+    assert.equal(await pending, 'data:image/jpeg;base64,/9j/2Q==')
+  }
+  const controller = new AbortController()
+  const canceled = bridge.capture(0, controller.signal)
+  controller.abort()
+  await assert.rejects(canceled)
+  const pending = bridge.capture()
+  const closed = once(ws, 'close')
+  await bridge.stop(false)
+  await assert.rejects(pending)
+  assert.equal((await closed)[0], 1000)
+  assert.equal((await bridge.start()).qr, state.qr)
+  await bridge.stop(true)
+  assert.equal(fs.existsSync(file), false)
+})
+test(
+  'HTTPS handoff requires the paired secret without starting screen capture',
+  { timeout: 10000 },
+  async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-test-'))
+    const Bridge = loadBridge()
+    const bridge = new Bridge(
+      dir,
+      { encryptString: Buffer.from },
+      () => {},
+      async (data, valid) => {
+        assert.ok(valid())
+        return { action: data.action }
+      },
+    )
+    t.after(() => {
+      bridge.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+    })
+    await bridge.start()
+    const pair = JSON.parse(fs.readFileSync(path.join(dir, 'tablet-pairing.bin')))
+    function send(token) {
+      return new Promise((resolve, reject) => {
+        const req = require('https').request(
+          'https://127.0.0.1:38761/transfer',
+          {
+            ca: pair.cert,
+            method: 'POST',
+            headers: { Authorization: 'Bearer ' + token },
+            checkServerIdentity: (_, cert) =>
+              assert.equal(cert.fingerprint256, new X509Certificate(pair.cert).fingerprint256),
+          },
+          (res) => {
+            let text = ''
+            res.on('data', (part) => (text += part))
+            res.on('end', () => resolve([res.statusCode, text]))
+          },
+        )
+        req.on('error', reject)
+        req.end(JSON.stringify({ action: 'pull' }))
+      })
+    }
+    assert.equal((await send('unknown'))[0], 403)
+    assert.deepEqual(await send(pair.secret), [200, '{"action":"pull"}'])
+    assert.equal(bridge.state().sharing, false)
+  },
+)
+
+function source(file) {
+  const code = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.CommonJS,
+    },
+  }).outputText
+  const out = {}
+  new Function('exports', 'require', code)(out, (n) =>
+    n.startsWith('.') ? source(path.resolve(path.dirname(file), n + '.ts')) : require(n),
+  )
+  return out
+}
+test('conversation handoff appends complete turns, preserves branches and ignores repeats', (t) => {
+  const { AppDatabase } = source(path.join(__dirname, '../src/main/database.ts'))
+  const { validatePacket } = source(path.join(__dirname, '../src/shared/handoff.ts'))
+  const db = new AppDatabase(':memory:')
+  t.after(() => db.close())
+  const id = require('crypto').randomUUID()
+  const turns = [{ question: '一', answer: '答一', model: 'm' }]
+  const packet = { id, title: '课堂', turns }
+  assert.throws(() => validatePacket({ ...packet, turns: [] }))
+  assert.throws(() => validatePacket({ ...packet, id: 'choice' }))
+  db.acceptHandoff(validatePacket(packet))
+  db.acceptHandoff(packet)
+  assert.deepEqual(db.handoff(id), packet)
+  turns.push({ question: '二', answer: '答二', model: 'n' })
+  db.acceptHandoff(packet)
+  assert.deepEqual(db.handoff(id), packet)
+  const before = db.listProjects().length
+  turns[1].answer = '另一个回答'
+  db.acceptHandoff(packet)
+  db.acceptHandoff(packet)
+  assert.equal(db.listProjects().length, before + 1)
+  assert.equal(db.handoff(id).turns[1].answer, '答二')
+})
+
+test('sync reconciles on connect, transfers only suffixes and preserves offline forks', async (t) => {
+  const { SyncPeer, delta } = source(path.join(__dirname, '../src/shared/sync.ts'))
+  const { AppDatabase } = source(path.join(__dirname, '../src/main/database.ts'))
+  const db = new AppDatabase(':memory:')
+  t.after(() => db.close())
+  const id = require('crypto').randomUUID()
+  const turn = (answer) => ({ question: 'q', answer, model: 'm' })
+  let room = { id, title: '课堂', updated: 100, turns: [turn('a')] }
+  const queue = []
+  const desktop = new SyncPeer(
+    {
+      ids: () => db.listProjects().map((p) => p.id),
+      read: (key) => db.snapshot(key),
+      excluded: (key) => db.syncExcluded(key),
+      apply: async (...args) => db.applySnapshot(...args),
+    },
+    (frame) => queue.push([mobile, frame]),
+  )
+  const mobile = new SyncPeer(
+    {
+      ids: () => [id],
+      read: (key) => (key === id ? room : undefined),
+      excluded: () => false,
+      apply: async (value) => {
+        room = value
+      },
+    },
+    (frame) => queue.push([desktop, frame]),
+  )
+  async function exchange(key) {
+    await mobile.index(key)
+    const patches = []
+    for (let n = 0; queue.length; n++) {
+      assert.ok(n < 20)
+      const [peer, frame] = queue.shift()
+      if (frame.patch) patches.push(frame.patch)
+      await peer.receive(frame)
+    }
+    return patches
+  }
+  assert.equal((await exchange()).length, 1)
+  assert.deepEqual(db.snapshot(id), room)
+  assert.equal((await exchange()).length, 0)
+  room = { ...room, updated: 200, turns: [turn('a'), turn('b')] }
+  assert.deepEqual((await exchange(id))[0].turns, [turn('b')])
+  room = { ...room, updated: 300, turns: [turn('a'), turn('c')] }
+  await exchange()
+  assert.deepEqual(db.snapshot(id), room)
+  const backup = db.listProjects().find((p) => p.id.startsWith('backup:'))
+  assert.equal(db.snapshot(backup.id).turns[1].answer, 'b')
+  db.markActivity(id, false, 400)
+  await exchange()
+  assert.equal(room.updated, 400)
+  assert.equal((await exchange()).length, 0)
+  const patch = await delta({ ...room, updated: 500 })
+  patch.turns[0].answer = 'modified'
+  await assert.rejects(desktop.receive({ op: 'patch', patch }))
+  assert.deepEqual(db.snapshot(id), room)
+  db.markActivity(id, true)
+  assert.equal((await exchange()).length, 0)
+})
+
+test('signed releases reject tampering and downgrades', { skip: !process.env.MARGIN_RELEASE_DIR }, () => {
+  const dir = process.env.MARGIN_RELEASE_DIR
+  const { readManifest } = source(path.join(__dirname, '../src/main/updates.ts'))
+  const raw = fs.readFileSync(path.join(dir, 'margin-update.json'), 'utf8')
+  const version = require('../package.json').version
+  assert.equal(readManifest(raw, '0.0.0').version, version)
+  assert.equal(readManifest(raw, version), null)
+  assert.equal(readManifest(raw, '999.0.0'), null)
+  const envelope = JSON.parse(raw)
+  const data = JSON.parse(Buffer.from(envelope.payload, 'base64'))
+  assert.throws(() =>
+    readManifest(JSON.stringify({ ...envelope, payload: envelope.payload.slice(4) }), '0.0.0'),
+  )
+  for (const name of ['Margin-' + version + '-Setup.exe', 'Margin-Android-' + version + '.apk']) {
+    const file = fs.readFileSync(path.join(dir, name))
+    assert.equal(file.length, data[name].size)
+    assert.equal(require('crypto').createHash('sha256').update(file).digest('hex'), data[name].sha256)
+  }
+})

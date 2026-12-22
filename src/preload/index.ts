@@ -35,6 +35,16 @@ function subscribe<T>(channel: string, callback: (payload: T) => void): () => vo
 }
 
 const api: MarginApi = {
+  updates: {action:op=>ipcRenderer.invoke('update:action',op),onReady:fn=>subscribe('update:ready',fn)},
+  tablet: {
+    sync: () => ipcRenderer.invoke('tablet:sync'),
+    state: () => ipcRenderer.invoke('tablet:state'),
+    start: (address) => ipcRenderer.invoke('tablet:start', address),
+    stop: (forget) => ipcRenderer.invoke('tablet:stop', forget),
+    preview: () => ipcRenderer.invoke('tablet:preview'),
+    onReceived: (callback) => subscribe('tablet:received', callback),
+    onState: (callback) => subscribe('tablet:state', callback)
+  },
   history: {
     preview: (input) => ipcRenderer.invoke('history:preview', input),
     remove: (input) => ipcRenderer.invoke('history:remove', input)
@@ -64,6 +74,9 @@ const api: MarginApi = {
   quota: {
     deepSeek: (id) => ipcRenderer.invoke('quota:deepseek', id),
     deepSeekUsage: (id) => ipcRenderer.invoke('quota:deepseek-usage', id),
+    syncDeepSeekUsage: (id) => ipcRenderer.invoke('quota:sync-deepseek-usage', id),
+    signInDeepSeekUsage: (id) => ipcRenderer.invoke('quota:sign-in-deepseek-usage', id),
+    disconnectDeepSeekUsage: (id) => ipcRenderer.invoke('quota:disconnect-deepseek-usage', id),
     importDeepSeekUsage: (id) => ipcRenderer.invoke('quota:import-deepseek-usage', id),
     codex: () => ipcRenderer.invoke('quota:codex')
   },

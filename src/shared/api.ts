@@ -8,6 +8,7 @@ import type {
   CodexQuota,
   DeepSeekQuota,
   DeepSeekUsageReport,
+  DeepSeekUsageSync,
   TodoItem,
   Folder,
   FolderKind,
@@ -44,7 +45,23 @@ export interface FolderDeleteResult {
   folders: number
 }
 
+export type Attachment =
+  | { kind: 'image'; name: string; dataUrl: string }
+  | { kind: 'code'; name: string; text: string }
+
+export interface TabletState {
+  syncDevices?: string[]
+  syncStatus?: string
+  active: boolean
+  connected: boolean
+  sharing: boolean
+  addresses: string[]
+  address?: string
+  qr?: string
+}
+
 export interface SendMessageInput {
+  attachments?: Attachment[]
   webSearch?: boolean
   projectId: string
   text: string
@@ -88,7 +105,21 @@ export interface HistoryPreview {
   fileBytes: number
 }
 
+export interface UpdateState { version:string; status:string; ready:boolean; checking:boolean }
 export interface MarginApi {
+  updates: {
+    action:(op:'check'|'install'|'state')=>Promise<UpdateState>
+    onReady:(fn:(text:string)=>void)=>()=>void
+  }
+  tablet: {
+    sync: () => Promise<void>
+    state: () => Promise<TabletState>
+    start: (address?: string) => Promise<TabletState>
+    stop: (forget: boolean) => Promise<void>
+    preview: () => Promise<string>
+    onReceived: (callback: (id: string) => void) => () => void
+    onState: (callback: (state: TabletState) => void) => () => void
+  }
   history: {
     preview: (input: HistoryFilter) => Promise<HistoryPreview>
     remove: (input: HistoryFilter) => Promise<HistoryPreview>
@@ -114,6 +145,9 @@ export interface MarginApi {
   quota: {
     deepSeek: (providerId: string) => Promise<DeepSeekQuota>
     deepSeekUsage: (providerId: string) => Promise<DeepSeekUsageReport | null>
+    syncDeepSeekUsage: (providerId: string) => Promise<DeepSeekUsageSync>
+    signInDeepSeekUsage: (providerId: string) => Promise<DeepSeekUsageSync>
+    disconnectDeepSeekUsage: (providerId: string) => Promise<void>
     importDeepSeekUsage: (providerId: string) => Promise<IpcResult<DeepSeekUsageReport | null>>
     codex: () => Promise<IpcResult<CodexQuota>>
   }

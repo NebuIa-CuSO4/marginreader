@@ -4,6 +4,7 @@ import path from 'node:path'
 
 interface CredentialFile {
   keys: Record<string, string>
+  deepSeekLogins?: Record<string, string>
 }
 
 function credentialPath(): string {
@@ -34,9 +35,13 @@ export async function hasApiKey(providerId: string): Promise<boolean> {
 }
 
 export async function getApiKey(providerId: string): Promise<string | null> {
+  return readCredential('keys', providerId)
+}
+
+async function readCredential(group: 'keys' | 'deepSeekLogins', providerId: string): Promise<string | null> {
   try {
     const store = await readStore()
-    const encrypted = store.keys[providerId]
+    const encrypted = store[group]?.[providerId]
     if (!encrypted) return null
     return safeStorage.decryptString(Buffer.from(encrypted, 'base64'))
   } catch {
@@ -66,6 +71,24 @@ export async function saveApiKey(providerId: string, key: string): Promise<void>
 
 export async function clearApiKey(providerId: string): Promise<void> {
   await updateStore((store) => { delete store.keys[providerId] })
+}
+
+export function getDeepSeekLogin(providerId: string): Promise<string | null> {
+  return readCredential('deepSeekLogins', providerId)
+}
+
+export async function saveDeepSeekLogin(providerId: string, token: string): Promise<void> {
+  if (!safeStorage.isEncryptionAvailable()) throw new Error('当前系统无法安全保存 DeepSeek 网页登录。')
+  const encrypted = safeStorage.encryptString(token).toString('base64')
+  await updateStore((store) => {
+    store.deepSeekLogins = { ...store.deepSeekLogins, [providerId]: encrypted }
+  })
+}
+
+export async function clearDeepSeekLogin(providerId: string): Promise<void> {
+  await updateStore((store) => {
+    if (store.deepSeekLogins) delete store.deepSeekLogins[providerId]
+  })
 }
 
 export async function listConfiguredProviders(): Promise<string[]> {

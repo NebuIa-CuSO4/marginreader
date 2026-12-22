@@ -3118,3 +3118,19 @@ button:disabled {
   flex: 0 0 auto;
   white-space: nowrap;
 }
+
+.devices {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  font-size: 12px;
+}
+.devices label { display: grid; gap: 5px; }
+.devices img { width: 100%; flex: none; border-radius: 8px; }
+.devices small { color: var(--muted); line-height: 1.6; }
+.source-button { font-size: 11px; color: var(--accent); padding: 4px; white-space: nowrap; }
+.file-list { max-height: 145px; overflow: auto; }
+.file-list .composer-attachment-meta { overflow-wrap: anywhere; }
+.composer-tools { flex-wrap: wrap; }
+.composer-right { margin-left: auto; }

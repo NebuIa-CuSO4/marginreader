@@ -1,3 +1,6 @@
+import {startUpdates} from './updates'
+import { SyncHub } from './syncHub'
+import { validatePacket, type Handoff } from '../shared/handoff'
 import {
   app,
   BrowserWindow,
@@ -7,6 +10,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  safeStorage,
   net,
   Tray
 } from 'electron'
@@ -25,6 +29,7 @@ import type {
   ConversationInspection,
   DeepSeekQuota,
   DeepSeekUsageReport,
+  DeepSeekUsageSync,
   IpcResult,
   Note,
   SelectionAction,
@@ -42,8 +47,9 @@ import type {
   SendMessageInput
 } from '../shared/api'
 import { isOfficialDeepSeek } from '../shared/types'
-import { deepSeekToday, readCodexQuota, readDeepSeekBalance } from './quota'
-import { DeepSeekUsageError, importDeepSeekUsage } from './deepSeekUsage'
+import { readCodexQuota, readDeepSeekBalance } from './quota'
+import { signInDeepSeek } from './deepSeekLogin'
+import { DeepSeekLoginExpired, DeepSeekUsageError, importDeepSeekUsage, readOfficialDeepSeekUsage } from './deepSeekUsage'
 import { cleanRequestFiles } from './historyFiles'
 import { AppDatabase } from './database'
 import { getDatabasePath, getPreload, getRendererFile, getResource, getTempDir } from './paths'
@@ -62,25 +68,41 @@ import { CHATGPT_PROVIDER_ID, OPENAI_RESOURCE, chatGPTAccessToken, connectChatGP
 import type { ApiMessage } from './apiClient'
 import {
   clearApiKey,
+  clearDeepSeekLogin,
   getApiKey,
+  getDeepSeekLogin,
   hasApiKey,
-  saveApiKey
+  saveApiKey,
+  saveDeepSeekLogin
 } from './apiCredentials'
+import { TabletBridge } from './tablet'
 import { CaptureService } from './capture'
 import { SelectionService } from './selection'
 
 let db: AppDatabase
 let windows: WindowManager
+let tablet: TabletBridge
+let hub: SyncHub
 let capture: CaptureService
 let selection: SelectionService
 let tray: Tray | null = null
 let isQuitting = false
+let deepSeekLoginOpen = false
 const activeRequests = new Map<string, { assistantId: string; controller: AbortController }>()
 let inspectorWindow: BrowserWindow | null = null
 const REQUEST_LOG_LIMIT = 60
 
 function getRequestLogDir(): string {
   return path.join(app.getPath('userData'), 'request-logs')
+}
+
+function deepSeekSyncError(error: unknown, linked = false): DeepSeekUsageSync {
+  if (error instanceof DeepSeekLoginExpired) return { status: 'sign-in', expired: true }
+  return {
+    status: 'error',
+    linked,
+    message: error instanceof DeepSeekUsageError ? error.message : '暂时无法同步 DeepSeek 官方用量，请重试。'
+  }
 }
 const debugFile = process.env.MARGIN_DEBUG
   ? path.join(process.cwd(), 'margin-debug.log')
@@ -353,6 +375,7 @@ async function manageHistory(input: HistoryFilter, remove = false): Promise<Hist
     const cutoff = input.messages ? db.historyCutoff(input.projectId, input.before) : 0
     const messages = input.messages ? (remove ? db.deleteMessagesBefore(input.projectId, cutoff)
       : db.countMessagesBefore(input.projectId, cutoff)) : 0
+    if(remove && messages){db.markActivity(input.projectId,true)}
     const files = await cleanRequestFiles(getRequestLogDir(), input, remove)
     if (remove && inspectorWindow && !inspectorWindow.isDestroyed()) inspectorWindow.webContents.reload()
     return { messages, ...files }
@@ -362,6 +385,11 @@ async function manageHistory(input: HistoryFilter, remove = false): Promise<Hist
 }
 
 function registerIpc(): void {
+  ipcMain.handle('tablet:sync', () => hub.request())
+  ipcMain.handle('tablet:state', () => tablet.state())
+  ipcMain.handle('tablet:start', (_event, address?: string) => tablet.start(address))
+  ipcMain.handle('tablet:stop', (_event, forget: boolean) => tablet.stop(forget))
+  ipcMain.handle('tablet:preview', () => tablet.capture(db.getSettings().tabletQuality))
   ipcMain.handle('history:preview', (_event, input: HistoryFilter) => manageHistory(input))
   ipcMain.handle('history:remove', (_event, input: HistoryFilter) => manageHistory(input, true))
   ipcMain.on('app:renderer-error', (_event, area: string, name: string) => {
@@ -499,18 +527,44 @@ function registerIpc(): void {
         const displayText = input.displayText?.trim() || text
         const model = conversation.model || provider.defaultModel
         const settings = db.getSettings()
-        let imageForRequest = input.imageDataUrl ?? ''
-        let ocrText = ''
-        let screenContextApplied = false
-        if (!imageForRequest && settings.autoScreenContext) {
-          const screen = await capture.captureForContext(!provider.supportsVision, settings.archiveRequestImages)
-          imageForRequest = screen.imageDataUrl
-          ocrText = screen.text
-          screenContextApplied = Boolean(imageForRequest || ocrText)
-          if (screen.error) debug('auto screen context capture failed')
-        } else if (imageForRequest && !provider.supportsVision) {
-          ocrText = await capture.ocrDataUrl(imageForRequest)
+        const attachments = input.attachments ?? []
+        const images = input.imageDataUrl ? [input.imageDataUrl] : []
+        const files: string[] = []
+        if (attachments.length > 8) throw new Error('每次最多发送 8 个附件。')
+        for (const attachment of attachments) {
+          if (attachment.kind === 'image') images.push(attachment.dataUrl)
+          else files.push('【代码文件 ' + attachment.name + '】\n' + attachment.text + '\n【文件结束】')
         }
+        if (files.join('').length > 48000) throw new Error('代码合计超过 48,000 字符，请分次发送。')
+        const vision = isOfficialDeepSeek(provider) && model === 'deepseek-flash' ? true
+          : isOfficialDeepSeek(provider) && model === 'deepseek-v4-pro' ? false : provider.supportsVision
+        let screenContextApplied = false
+        const recognized: string[] = []
+        if (!images.length && settings.autoScreenContext) {
+          if (settings.screenDevice === 'tablet') {
+            images.push(await tablet.capture(settings.tabletQuality, controller.signal))
+            screenContextApplied = true
+          } else {
+            const screen = await capture.captureForContext(!vision, settings.archiveRequestImages)
+            if (screen.imageDataUrl) images.push(screen.imageDataUrl)
+            if (screen.text) recognized.push(screen.text)
+            screenContextApplied = Boolean(screen.imageDataUrl || screen.text)
+          }
+        }
+        if (images.reduce((total, image) => total + image.length, 0) > 28000000) {
+          throw new Error('图片合计过大，请减少图片或降低分辨率。')
+        }
+        if (!vision && !recognized.length) {
+          for (const image of images) {
+            if (controller.signal.aborted) return { ok: false, code: 'API_ABORTED', error: '已取消' }
+            const result = await capture.ocrDataUrl(image)
+            if (!result) throw new Error('当前模型仅接收文字，有图片未识别出文字。请切换视觉模型。')
+            recognized.push(result)
+          }
+        }
+        const ocrText = recognized.join('\n\n')
+        const prompt = [text, ...files].join('\n\n')
+        if (attachments.length && prompt.length + ocrText.length > 68000) throw new Error('附件与问题过长，请分次发送。')
         const requestId = newRequestId()
         const { built, log } = buildRequest(
           input.projectId,
@@ -518,14 +572,23 @@ function registerIpc(): void {
           requestId,
           project.title,
           db.listContextMessages(input.projectId),
-          text,
+          prompt,
           displayText,
-          imageForRequest,
+          images,
           screenContextApplied,
           ocrText,
-          { id: provider.id, name: provider.name, supportsVision: provider.supportsVision },
+          { id: provider.id, name: provider.name, supportsVision: vision },
           model
         )
+        if (files.length) {
+          // Keep source files out of the request log, including its structured message copy.
+          log.apiText = displayText
+          const last = log.request.at(-1)
+          if (last) {
+            if (typeof last.text === 'string') last.text = displayText
+            else for (const part of last.parts ?? []) if (part.type === 'text') part.text = displayText
+          }
+        }
         if (!settings.archiveRequestImages) log.images = []
         if (built.imageOmitted) {
           await writeRequestLog(getRequestLogDir(), { ...log, error: '模型不支持图片，且 OCR 没有识别出文字' })
@@ -627,6 +690,7 @@ function registerIpc(): void {
           )
           content = result.content
           log.searchStatus = result.searchStatus
+          db.markActivity(input.projectId)
           await finishLog('done', { usage: result.usage, finishReason: result.finishReason })
           sendToRenderer('chat:stream', {
             projectId: input.projectId,
@@ -677,6 +741,7 @@ function registerIpc(): void {
         return { ok: false, code, error: message }
       } finally {
         activeRequests.delete(input.projectId)
+        if(!isQuitting)hub.request(input.projectId)
       }
     }
   )
@@ -714,13 +779,12 @@ function registerIpc(): void {
   ipcMain.handle('quota:deepseek', async (_event, providerId: string): Promise<DeepSeekQuota> => {
     const provider = db.getApiProvider(providerId)
     if (!provider || !isOfficialDeepSeek(provider)) throw new Error('请选择 DeepSeek 官方 API。')
-    const today = await deepSeekToday(getRequestLogDir(), providerId)
     try {
       const key = await getApiKey(providerId)
       if (!key) throw new Error('请先在设置中配置 DeepSeek API Key。')
-      return { today, balances: await readDeepSeekBalance(key) }
+      return { balances: await readDeepSeekBalance(key) }
     } catch (error) {
-      return { today, balances: [], balanceError: error instanceof Error ? error.message : String(error) }
+      return { balances: [], balanceError: error instanceof Error ? error.message : String(error) }
     }
   })
   ipcMain.handle('quota:codex', async () => {
@@ -734,6 +798,50 @@ function registerIpc(): void {
   ipcMain.handle('quota:deepseek-usage', (_event, providerId: string): DeepSeekUsageReport | null => {
     const provider = db.getApiProvider(providerId)
     return provider && isOfficialDeepSeek(provider) ? db.getDeepSeekUsage(providerId) : null
+  })
+
+  ipcMain.handle('quota:sync-deepseek-usage', async (_event, providerId: string): Promise<DeepSeekUsageSync> => {
+    const provider = db.getApiProvider(providerId)
+    if (!provider || !isOfficialDeepSeek(provider)) return { status: 'error', message: '请选择 DeepSeek 官方 API。' }
+    const token = await getDeepSeekLogin(providerId)
+    if (!token) return { status: 'sign-in' }
+    try {
+      const day = await readOfficialDeepSeekUsage(net.fetch, token)
+      if (token !== await getDeepSeekLogin(providerId)) return { status: 'cancelled' }
+      return { status: 'ready', day, syncedAt: Date.now() }
+    } catch (error) {
+      if (token !== await getDeepSeekLogin(providerId)) return { status: 'cancelled' }
+      return deepSeekSyncError(error, true)
+    }
+  })
+
+  ipcMain.handle('quota:sign-in-deepseek-usage', async (event, providerId: string): Promise<DeepSeekUsageSync> => {
+    const provider = db.getApiProvider(providerId)
+    if (!provider || !isOfficialDeepSeek(provider)) return { status: 'error', message: '请选择 DeepSeek 官方 API。' }
+    if (deepSeekLoginOpen) return { status: 'error', message: 'DeepSeek 登录窗口已经打开。' }
+    deepSeekLoginOpen = true
+    try {
+      const apiKey = await getApiKey(providerId)
+      const token = await signInDeepSeek(BrowserWindow.fromWebContents(event.sender))
+      if (!token) return { status: 'cancelled' }
+      const day = await readOfficialDeepSeekUsage(net.fetch, token)
+      const currentKey = await getApiKey(providerId)
+      const current = db.getApiProvider(providerId)
+      if (!current || !isOfficialDeepSeek(current) || apiKey !== currentKey) {
+        throw new DeepSeekUsageError('DeepSeek API 配置已更改，请重新登录。')
+      }
+      await saveDeepSeekLogin(providerId, token)
+      return { status: 'ready', day, syncedAt: Date.now() }
+    } catch (error) {
+      return deepSeekSyncError(error)
+    } finally {
+      deepSeekLoginOpen = false
+    }
+  })
+
+  ipcMain.handle('quota:disconnect-deepseek-usage', async (_event, providerId: string) => {
+    const provider = db.getApiProvider(providerId)
+    if (provider && isOfficialDeepSeek(provider)) await clearDeepSeekLogin(providerId)
   })
 
   ipcMain.handle('quota:import-deepseek-usage', async (event, providerId: string): Promise<IpcResult<DeepSeekUsageReport | null>> => {
@@ -812,7 +920,10 @@ function registerIpc(): void {
         return { ...db.saveApiProvider({ ...current, supportsVision: input.supportsVision }), hasKey: await hasChatGPTSession() }
       }
       const provider = db.saveApiProvider(input.kind === 'openai-responses' ? { ...input, baseUrl: OPENAI_RESOURCE } : input)
-      if (!isOfficialDeepSeek(provider)) db.clearDeepSeekUsage(provider.id)
+      if (current && isOfficialDeepSeek(current) && !isOfficialDeepSeek(provider)) {
+        db.clearDeepSeekUsage(provider.id)
+        await clearDeepSeekLogin(provider.id)
+      }
       const settings = db.getSettings()
       if (!settings.defaultProviderId) {
         db.updateSettings({ defaultProviderId: provider.id, defaultModel: provider.defaultModel })
@@ -844,6 +955,7 @@ function registerIpc(): void {
     }
     db.deleteApiProvider(id)
     await clearApiKey(id)
+    await clearDeepSeekLogin(id)
     const providers = db.listApiProviders()
     if (db.getSettings().defaultProviderId === id) {
       db.updateSettings({
@@ -860,13 +972,17 @@ function registerIpc(): void {
     if (!String(key ?? '').trim()) throw new Error('API Key 不能为空。')
     const previousKey = await getApiKey(providerId)
     await saveApiKey(providerId, key)
-    if (previousKey !== key.trim()) db.clearDeepSeekUsage(providerId)
+    if (previousKey !== key.trim()) {
+      db.clearDeepSeekUsage(providerId)
+      await clearDeepSeekLogin(providerId)
+    }
     await emitApiStatus()
   })
 
   ipcMain.handle('api:clear-key', async (_event, providerId: string) => {
     await clearApiKey(providerId)
     db.clearDeepSeekUsage(providerId)
+    await clearDeepSeekLogin(providerId)
     await emitApiStatus()
   })
 
@@ -1187,6 +1303,27 @@ function backupBeforeApiMigration(): void {
   }
 }
 
+async function exchange(raw: unknown, valid: () => boolean): Promise<unknown> {
+  const request = raw as { action: string; packet?: Handoff }
+  const pull = request.action === 'pull'
+  if (!pull && request.action !== 'push') throw new Error('unknown action')
+  const packet = validatePacket(pull ? db.handoff(activeProjectId(db.getSettings())) : request.packet!)
+  if (!valid() || activeRequests.has(packet.id)) throw new Error('busy')
+  if (!windows.window || windows.window.isDestroyed()) throw new Error('no window')
+  const result = await dialog.showMessageBox(windows.window, {
+    type: 'question', title: '页边 · 平板会话接续',
+    message: pull ? '将当前会话发送给已配对平板？' : '接收平板会话并加入电脑记录？',
+    detail: '《' + packet.title + '》 · ' + packet.turns.length + ' 轮问答。仅传输已完成的问答文本和模型名。分歧将保留为新会话。',
+    buttons: ['取消', pull ? '发送' : '接收'], defaultId: 0, cancelId: 0
+  })
+  if (result.response !== 1 || !valid() || activeRequests.has(packet.id)) return { error: '电脑已取消或会话忙碌' }
+  if (pull) return { packet }
+  const message = db.acceptHandoff(packet)
+  hub.request(packet.id)
+  sendToRenderer('tablet:received', packet.id)
+  return { message }
+}
+
 async function bootstrap(): Promise<void> {
   debug('bootstrap start')
   app.setAppUserModelId('com.margin.reader')
@@ -1202,6 +1339,25 @@ async function bootstrap(): Promise<void> {
   debug('db ready')
 
   windows = new WindowManager()
+  hub = new SyncHub(app.getPath('userData'),{
+    ids:()=>db.listProjects().map(p=>p.id),
+    excluded:id=>activeRequests.has(id)||db.syncExcluded(id),
+    read:id=>db.snapshot(id),
+    apply:async(next,previous,common)=>{
+      if(activeRequests.has(next.id))return
+      db.applySnapshot(next,previous,common)
+      sendToRenderer('tablet:received',next.id)
+    }
+  },async label=>{
+    if(!windows.window)return false
+    const result=await dialog.showMessageBox(windows.window,{
+      type:'question',title:'页边 · 同步授权',message:'允许设备 '+label+' 自动同步全部会话？',
+      detail:'核对手机或平板上的设备码。每次连接会补齐问答文本，之后仅传有变化的会话。两端独立登录，不共享屏幕。忘记配对将撤销所有授权。',
+      buttons:['拒绝','允许此设备'],defaultId:0,cancelId:0
+    })
+    return result.response===1
+  },()=>sendToRenderer('tablet:state',tablet.state()))
+  tablet = new TabletBridge(app.getPath('userData'), safeStorage, (state) => sendToRenderer('tablet:state', state), exchange,hub)
   capture = new CaptureService(
     windows,
     currentSettings,
@@ -1218,8 +1374,11 @@ async function bootstrap(): Promise<void> {
     sendToRenderer('selection:action', { action, text })
   })
 
+  startUpdates(()=>db.getSettings().autoUpdates!==false,()=>activeRequests.size>0||tablet.state().sharing,
+    status=>sendToRenderer('update:ready',status))
   registerIpc()
   const mainWindow = windows.create(settings)
+  if(hub.resume())void tablet.start().catch(()=>undefined)
   debug('main window created')
   let recoveredRenderer = false
   mainWindow.webContents.on('render-process-gone', (_event, details) => {
@@ -1265,8 +1424,10 @@ if (!gotLock) {
   })
 }
 
-app.on('before-quit', () => {
+app.on('before-quit', (event) => {
+  if(event.defaultPrevented)return
   isQuitting = true
+  tablet?.close()
   globalShortcut.unregisterAll()
   tray?.destroy()
   tray = null

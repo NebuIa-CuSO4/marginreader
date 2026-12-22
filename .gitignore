@@ -24,3 +24,7 @@ electron-out.log
 electron-err.log
 electron-default-out.log
 electron-default-err.log
+*.jks
+*.keystore
+*.dpapi
+*.p12

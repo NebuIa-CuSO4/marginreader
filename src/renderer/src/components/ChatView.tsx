@@ -1,6 +1,9 @@
+import { readAttachment } from '../attachments'
+import type { Attachment } from '../../../shared/api'
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   Camera,
+  Paperclip,
   Copy,
   Languages,
   Loader2,
@@ -23,8 +26,11 @@ interface ChatViewProps {
   sending: boolean
   composer: string
   apiReady: boolean
-  pendingImage: { dataUrl: string; width: number; height: number } | null
-  onRemoveImage: () => void
+  attachments: Attachment[]
+  onFiles: (files: Attachment[]) => void
+  onRemove: (index: number) => void
+  source: string
+  onDevice: () => void
   onComposerChange: (value: string) => void
   onSend: (webSearch: boolean) => Promise<boolean>
   canSearch: boolean
@@ -130,8 +136,7 @@ export function ChatView({
   sending,
   composer,
   apiReady,
-  pendingImage,
-  onRemoveImage,
+  attachments, onFiles, onRemove, source, onDevice,
   onComposerChange,
   onSend,
   canSearch,
@@ -249,8 +254,28 @@ export function ChatView({
     }
   }
 
+  const filePicker = useRef<HTMLInputElement>(null)
+  const [reading, setReading] = useState(false)
+  const [fileError, setFileError] = useState('')
+  async function attach(files: FileList): Promise<void> {
+    if (!files.length || reading) return
+    if (files.length + attachments.length > 8) return setFileError('每次最多附加 8 个文件。')
+    setReading(true)
+    setFileError('')
+    try {
+      const result: Attachment[] = []
+      for (const file of Array.from(files)) result.push(await readAttachment(file))
+      onFiles(result)
+    } catch (error) {
+      setFileError(error instanceof Error ? error.message : '无法读取附件')
+    } finally {
+      setReading(false)
+    }
+  }
+
   function handleSend(): void {
     nearBottomRef.current = true
+    if (reading) return
     void onSend(canSearch && webSearch).then((sent) => {
       if (sent) setWebSearch(false)
     })
@@ -309,26 +334,35 @@ export function ChatView({
             还没有配置 API。请先在设置中选择 API 服务、填写密钥并指定模型。
           </div>
         )}
-        <div className="composer">
-          {pendingImage && (
-            <div className="composer-attachment">
-              <img src={pendingImage.dataUrl} alt="待发送的截图" />
-              <div className="composer-attachment-meta">
-                <span>截图</span>
-                <span>
-                  {pendingImage.width} × {pendingImage.height}
-                </span>
+        <div className="composer" onDragOver={(event) => event.preventDefault()} onDrop={(event) => {
+          event.preventDefault()
+          void attach(event.dataTransfer.files)
+        }} onPaste={(event) => {
+          if (event.clipboardData.files.length) {
+            event.preventDefault()
+            void attach(event.clipboardData.files)
+          }
+        }}>
+          <input hidden multiple type="file" ref={filePicker} onChange={(event) => {
+            if (event.target.files) void attach(event.target.files)
+            event.target.value = ''
+          }} />
+          {reading && <small>正在读取附件…</small>}
+          {fileError && <div role="alert" className="form-error">{fileError}</div>}
+          <div className="file-list">
+            {attachments.map((file, index) => (
+              <div className="composer-attachment" key={index}>
+                {file.kind === 'image' ? <img src={file.dataUrl} alt={file.name} /> : <Paperclip size={16} />}
+                <div className="composer-attachment-meta">
+                  <span>{file.name}</span>
+                  {file.kind === 'code' && <span>{file.text.length.toLocaleString()} 字符 · 本轮发送</span>}
+                </div>
+                <button className="composer-attachment-remove" title="移除附件" onClick={() => onRemove(index)} type="button">
+                  <X size={14} />
+                </button>
               </div>
-              <button
-                className="composer-attachment-remove"
-                title="移除截图"
-                onClick={onRemoveImage}
-                type="button"
-              >
-                <X size={14} />
-              </button>
-            </div>
-          )}
+            ))}
+          </div>
           <textarea
             ref={textareaRef}
             value={composer}
@@ -339,12 +373,15 @@ export function ChatView({
                 handleSend()
               }
             }}
-            placeholder="输入问题；截图会作为图片直接上传…"
+            placeholder="输入问题，或拖入图片和代码文件…"
             rows={3}
           />
           <div className="composer-tools">
             <div className="composer-left">
-              <button className="tool-button" title="截图并附加图片" onClick={onCapture}>
+              <button className="tool-button" title="添加图片或代码文件" disabled={reading} onClick={() => filePicker.current?.click()}>
+                <Paperclip size={17} />
+              </button>
+              <button className="tool-button" title="本机截图并附加图片" onClick={onCapture}>
                 <Camera size={17} />
               </button>
               <button className="tool-button" title="划词翻译 / 解释" onClick={onSelectionHelp}>
@@ -358,7 +395,9 @@ export function ChatView({
                   联网搜索
                 </label>
               )}
-              <span className="send-hint">Enter 发送</span>
+              <button className="source-button" title="截图来源" onClick={onDevice}>
+                {attachments.some((file) => file.kind === 'image') ? '附图' : source}
+              </button>
               {sending ? (
                 <button className="send-button stop" title="停止生成" onClick={onStop}>
                   <Square size={15} fill="currentColor" />
@@ -368,7 +407,7 @@ export function ChatView({
                   className="send-button"
                   title="发送"
                   onClick={handleSend}
-                  disabled={!composer.trim() && !pendingImage}
+                  disabled={reading || (!composer.trim() && !attachments.length)}
                 >
                   <Send size={16} />
                 </button>

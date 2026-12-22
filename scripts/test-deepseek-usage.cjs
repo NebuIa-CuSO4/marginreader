@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict')
 const { test } = require('node:test')
-const { summarizeDeepSeekUsage } = require('../src/main/deepSeekUsage.ts')
+const { DeepSeekLoginExpired, readOfficialDeepSeekUsage, summarizeDeepSeekUsage } = require('../src/main/deepSeekUsage.ts')
 
 test('daily costs preserve official amounts and keep currencies separate', () => {
   const cost = [
@@ -45,4 +45,33 @@ test('incomplete or malformed exports do not return misleading official amounts'
   assert.throws(() => summarizeDeepSeekUsage('utc_date,cost,currency', amount), /没有用量记录/)
   assert.throws(() => summarizeDeepSeekUsage('utc_date,cost,currency\n2026-02-29,1,CNY', amount), /无效日期/)
   assert.throws(() => summarizeDeepSeekUsage('utc_date,cost,currency\n2026-11-25,invalid,CNY', amount), /无效金额/)
+})
+
+test('an empty official export still reports the requested day', () => {
+  const cost = 'start_time_iso,cost,currency'
+  const amount = 'start_time_iso,type,amount'
+  const { days } = summarizeDeepSeekUsage(cost, amount, 123, '2026-11-25')
+  assert.deepEqual(days, [{ date: '2026-11-25', costs: [], cacheHitRate: null }])
+  assert.throws(() => summarizeDeepSeekUsage(
+    cost + '\n2026-11-24T23:00:00+08:00,1,CNY', amount, 123, '2026-11-25'), /日期与查询范围/)
+})
+
+test('an official sync requests one local day and recognizes both login expiry responses', async () => {
+  const now = new Date(2026, 10, 25, 13, 30)
+  const offset = -now.getTimezoneOffset() * 60
+  const start = Date.UTC(2026, 10, 25) / 1000 - offset
+  const expired = async (url, options) => {
+    const request = new URL(url)
+    assert.equal(request.origin, 'https://platform.deepseek.com')
+    assert.equal(request.pathname, '/api/v0/usage/export')
+    assert.deepEqual(Object.fromEntries(request.searchParams), {
+      start: String(start), end: String(start + 86400), tz: String(offset)
+    })
+    assert.equal(options.headers.Authorization, 'Bearer sample')
+    assert.equal(options.redirect, 'error')
+    return Response.json({ code: 40003 })
+  }
+  await assert.rejects(readOfficialDeepSeekUsage(expired, 'sample', now), DeepSeekLoginExpired)
+  const unauthorized = async () => new Response(null, { status: 401 })
+  await assert.rejects(readOfficialDeepSeekUsage(unauthorized, 'sample', now), DeepSeekLoginExpired)
 })

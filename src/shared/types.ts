@@ -5,11 +5,6 @@ export interface TodoItem {
   createdAt: number
 }
 
-export interface CostRange {
-  min: number
-  max: number
-}
-
 export interface DeepSeekUsageDay {
   date: string
   costs: Array<{ currency: string; total: string }>
@@ -24,14 +19,14 @@ export interface DeepSeekUsageReport {
 
 export interface DeepSeekQuota {
   balances: Array<{ currency: string; total: string }>
-  today: {
-    requests: number
-    tokens: number
-    estimatedCost: { CNY: CostRange; USD: CostRange }
-    unpricedRequests: number
-  }
   balanceError?: string
 }
+
+export type DeepSeekUsageSync =
+  | { status: 'ready'; day: DeepSeekUsageDay; syncedAt: number }
+  | { status: 'sign-in'; expired?: boolean }
+  | { status: 'cancelled' }
+  | { status: 'error'; message: string; linked?: boolean }
 
 export interface QuotaWindow {
   remaining: number
@@ -189,6 +184,7 @@ export type DockSide = 'right' | 'top'
 export type ThemeMode = 'light' | 'dark' | 'sepia'
 
 export interface Settings {
+  autoUpdates?: boolean
   dockSide: DockSide
   theme: ThemeMode
   pinned: boolean
@@ -199,6 +195,8 @@ export interface Settings {
   selectionShortcut: string
   autoSendSelection: boolean
   autoScreenContext: boolean
+  screenDevice?: 'desktop' | 'tablet'
+  tabletQuality?: number
   archiveRequestImages: boolean
   launchAtLogin: boolean
   activeProjectId: string

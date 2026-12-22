@@ -5,17 +5,11 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
-    inputs:
-      version:
-        description: Version without leading v
-        required: true
-        default: 0.2.13
-
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: release-${{ inputs.version || github.ref_name }}
+  group: release-${{ github.ref_name }}
   cancel-in-progress: true
 
 jobs:
@@ -49,23 +43,5 @@ jobs:
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
 
-      - name: Upload installer to release
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
-        run: |
-          $version = $env:RELEASE_VERSION -replace '^v', ''
-          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid version: $version" }
-          $installer = "release/Margin-$version-Setup.exe"
-          if (-not (Test-Path $installer)) { throw "Installer not found: $installer" }
-          $tag = "v$version"
-          gh release view $tag --json tagName 2>$null
-          if ($LASTEXITCODE) {
-            gh release create $tag $installer --verify-tag --title "Margin $version" --generate-notes
-          } else {
-            gh release upload $tag $installer --clobber
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-            gh release edit $tag --draft=false
-          }
-          exit $LASTEXITCODE
+      - name: Pairing and sync tests
+        run: node --test scripts/test-tablet.cjs

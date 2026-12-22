@@ -11,7 +11,6 @@ export const MAX_CONTEXT_MESSAGES = 60
 export interface BuiltRequest {
   messages: ApiMessage[]
   apiText: string
-  imageDataUrl: string
   imageOmitted: boolean
   ocrApplied: boolean
   screenContextApplied: boolean
@@ -43,7 +42,7 @@ export function buildRequestMessages(
   projectTitle: string,
   history: ChatMessage[],
   userText: string,
-  imageDataUrl: string,
+  images: string[],
   supportsVision: boolean
 ): ApiMessage[] {
   const prompt = systemPrompt(projectTitle)
@@ -58,10 +57,10 @@ export function buildRequestMessages(
   result.push({
     role: 'user',
     content:
-      imageDataUrl && supportsVision
+      images.length && supportsVision
         ? [
             { type: 'text', text: userText },
-            { type: 'image_url', image_url: { url: imageDataUrl } }
+            ...images.map((url) => ({ type: 'image_url' as const, image_url: { url } }))
           ]
         : userText
   })
@@ -177,14 +176,14 @@ export function buildRequest(
   history: ChatMessage[],
   text: string,
   displayText: string,
-  imageDataUrl: string,
+  images: string[],
   screenContextApplied: boolean,
   ocrText: string,
   provider: { id: string; name: string; supportsVision: boolean },
   model: string
 ): { built: BuiltRequest; log: Omit<ChatRequestLog, 'images'> & { images: string[] } } {
   let apiText = text
-  let image = imageDataUrl
+  let outgoing = images
   let imageOmitted = false
   let ocrApplied = false
   if (!provider.supportsVision) {
@@ -193,10 +192,10 @@ export function buildRequest(
       apiText = `${apiText}\n\n【${label}】\n${ocrText.trim()}`
       ocrApplied = true
     }
-    imageOmitted = Boolean(image) && !ocrApplied
-    image = ''
+    imageOmitted = images.length > 0 && !ocrApplied
+    outgoing = []
   }
-  const messages = buildRequestMessages(projectTitle, history, apiText, image, provider.supportsVision)
+  const messages = buildRequestMessages(projectTitle, history, apiText, outgoing, provider.supportsVision)
   const log = {
     requestId,
     projectId,
@@ -209,7 +208,7 @@ export function buildRequest(
     displayText,
     apiText,
     screenContextApplied,
-    imageAttached: Boolean(image),
+    imageAttached: outgoing.length > 0,
     imageOmitted,
     ocrApplied,
     trim: {
@@ -219,13 +218,12 @@ export function buildRequest(
       messageLimit: MAX_CONTEXT_MESSAGES
     },
     request: describeRequest(messages),
-    images: [imageDataUrl].filter(Boolean)
+    images
   }
   return {
     built: {
       messages,
       apiText,
-      imageDataUrl: image,
       imageOmitted,
       ocrApplied,
       screenContextApplied

@@ -1,0 +1,147 @@
+package com.margin.companion;
+
+import java.util.concurrent.TimeUnit;
+import java.io.*;
+import okhttp3.*;
+import org.json.*;
+
+final class ReaderApi {
+    private final LocalStore store;
+    private final OkHttpClient http=new OkHttpClient.Builder().followRedirects(false)
+        .followSslRedirects(false).connectTimeout(12,TimeUnit.SECONDS).readTimeout(120,TimeUnit.SECONDS).build();
+    private volatile Call generation;
+    private volatile boolean canceled;
+    private final ChatGPT subscription;
+    ReaderApi(LocalStore store,ChatGPT subscription) { this.store=store; this.subscription=subscription; }
+    interface Delta { void send(String text,String thought); }
+    void reset() { canceled=false; }
+    void cancel() {
+        canceled=true;
+        Call c=generation;
+        if (c!=null) c.cancel();
+    }
+    static String endpoint(JSONObject params) throws Exception {
+        HttpUrl url=HttpUrl.parse(params.getString("url"));
+        if (url==null || !url.isHttps() || !url.username().isEmpty() || !url.password().isEmpty()
+            || url.query()!=null || url.fragment()!=null) throw new Exception("请使用 HTTPS API 基础地址");
+        return url.toString().replaceAll("/+$","");
+    }
+    private Request.Builder request(String base,String path) throws Exception {
+        return new Request.Builder().url(base+path).header("Authorization","Bearer "+store.token(base));
+    }
+    private void check(Response res) throws Exception {
+        if (res.isSuccessful()) return;
+        String tip=res.code()==401?"请检查 API Key":res.code()==402?"余额不足":
+            res.code()==429?"请求频繁，请稍后重试":res.code()==400?"请检查模型、图片和联网能力":"请检查服务地址及模型";
+        throw new Exception("HTTP "+res.code()+" · "+tip);
+    }
+    Object query(String op, JSONObject p) throws Exception {
+        if(ChatGPT.PROFILE.equals(p.optString("url"))){
+            if(op.equals("configured"))return subscription.connected();
+            if(op.equals("models"))return subscription.models();
+            throw new Exception("ChatGPT 使用浏览器授权");
+        }
+        String base=endpoint(p);
+        if (op.equals("configured")) return store.configured(base);
+        if (op.equals("key")) { store.saveKey(base,p.getString("value").trim()); return true; }
+        boolean balance=op.equals("balance");
+        if (balance && !base.equals("https://api.deepseek.com")) throw new Exception("仅支持 DeepSeek 余额");
+        try(Response res=http.newCall(request(base,balance?"/user/balance":"/models").build()).execute()) {
+            check(res);
+            JSONArray rows=new JSONObject(res.body().string()).getJSONArray(balance?"balance_infos":"data");
+            JSONArray result=new JSONArray();
+            for(int i=0;i<rows.length();i++) {
+                JSONObject item=rows.getJSONObject(i);
+                result.put(balance?item.getString("currency")+" "+item.getString("total_balance"):item.getString("id"));
+            }
+            return result;
+        }
+    }
+    JSONObject talk(JSONObject p, Delta publish) throws Exception {
+        boolean plus=ChatGPT.PROFILE.equals(p.optString("url"));
+        Request.Builder builder=plus?subscription.request("/responses"):request(endpoint(p),"/chat/completions");
+        Request req=builder.header("Accept","text/event-stream").post(RequestBody.create(
+            MediaType.parse("application/json; charset=utf-8"),p.getJSONObject("body").toString())).build();
+        Call call=http.newCall(req);
+        generation=call;
+        if (canceled) call.cancel();
+        StringBuilder answer=new StringBuilder(),reason=new StringBuilder();
+        StringBuilder text=new StringBuilder(),thought=new StringBuilder();
+        long last=0;
+        boolean done=false;
+        try (Response res=call.execute()) {
+            if(plus && (res.code()==401||res.code()==403))throw new Exception("请重新登录 ChatGPT 并确认订阅权限");
+            if(plus && res.code()==402)throw new Exception("ChatGPT 计划用量不足");
+            check(res);
+            BufferedReader in=new BufferedReader(res.body().charStream());
+            String line;
+            while ((line=in.readLine())!=null) {
+                if (!line.startsWith("data:")) continue;
+                String value=line.substring(5).trim();
+                if (value.equals("[DONE]")) { if(!plus)done=true; break; }
+                if (value.isEmpty()) continue;
+                JSONObject chunk=new JSONObject(value);
+                if (chunk.has("error")) throw new Exception("服务中断了本次回答");
+                if(plus){
+                    String type=chunk.optString("type");
+                    if(type.equals("response.completed")){
+                        done=true;
+                        JSONArray output=chunk.getJSONObject("response").optJSONArray("output");
+                        StringBuilder finalText=new StringBuilder();
+                        if(output!=null)for(int i=0;i<output.length();i++){
+                            JSONObject item=output.getJSONObject(i);
+                            if(!"message".equals(item.optString("type")))continue;
+                            JSONArray parts=item.optJSONArray("content");
+                            if(parts==null)continue;
+                            for(int j=0;j<parts.length();j++){
+                                JSONObject part=parts.getJSONObject(j);
+                                if(!"output_text".equals(part.optString("type")))continue;
+                                if(finalText.length()>0)finalText.append("\n");
+                                finalText.append(part.optString("text"));
+                                JSONArray refs=part.optJSONArray("annotations");
+                                if(refs!=null)for(int k=0;k<refs.length();k++){
+                                    String url=refs.getJSONObject(k).optString("url");
+                                    if(url.startsWith("https://"))finalText.append("\n\n").append(url);
+                                }
+                            }
+                        }
+                        if(finalText.length()>0){answer=finalText;text.setLength(0);}
+                        break;
+                    }
+                    if(type.equals("response.failed")||type.equals("response.incomplete")||type.equals("error"))throw new Exception("ChatGPT 未能完成回答");
+                    if(type.equals("response.output_text.delta"))text.append(chunk.optString("delta"));
+                    else if(type.equals("response.reasoning_summary_text.delta"))thought.append(chunk.optString("delta"));
+                    else continue;
+                }else{
+                JSONArray choices=chunk.optJSONArray("choices");
+                if (choices==null || choices.length()==0) continue;
+                JSONObject choice=choices.getJSONObject(0);
+                if (!choice.isNull("finish_reason")) done=true;
+                JSONObject d=choice.optJSONObject("delta");
+                if (d==null) continue;
+                if (!d.isNull("content")) text.append(d.getString("content"));
+                if (!d.isNull("reasoning_content")) thought.append(d.getString("reasoning_content"));
+                }
+                long now=System.currentTimeMillis();
+                if (now-last>=70) {
+                    publish.send(text.toString(),thought.toString());
+                    answer.append(text); reason.append(thought);
+                    text.setLength(0); thought.setLength(0); last=now;
+                }
+            }
+            answer.append(text); reason.append(thought);
+            if (!done || answer.length()==0) throw new Exception("回答不完整，请重试或检查模型流式输出能力");
+            return new JSONObject().put("answer",answer.toString()).put("reason",reason.toString());
+        } finally { generation=null; }
+    }
+    JSONObject transfer(JSONObject pair,JSONObject data) throws Exception {
+        OkHttpClient link=CaptureService.pairedClient(pair).newBuilder().readTimeout(60,TimeUnit.SECONDS).build();
+        Request req=CaptureService.pairedRequest(pair).newBuilder()
+            .url("https://"+pair.getString("host")+":38761/transfer")
+            .post(RequestBody.create(MediaType.parse("application/json; charset=utf-8"),data.toString())).build();
+        try(Response res=link.newCall(req).execute()) {
+            if (!res.isSuccessful()) throw new Exception("未能接续，请检查电脑端是否允许传送或重新配对");
+            return new JSONObject(res.body().string());
+        } finally { link.connectionPool().evictAll(); }
+    }
+}

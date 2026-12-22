@@ -40,6 +40,13 @@ export function SettingsModal({
   onMessagesChanged,
   onClose
 }: SettingsModalProps): React.JSX.Element {
+  const [update,setUpdate]=useState<import('../../../shared/api').UpdateState>()
+  const [downloading,setDownloading]=useState(false)
+  useEffect(()=>{
+    const refresh=()=>void window.margin.updates.action('state').then(setUpdate)
+    refresh()
+    return window.margin.updates.onReady(refresh)
+  },[])
   const [toggleShortcut, setToggleShortcut] = useState(settings.toggleShortcut)
   const [screenshotShortcut, setScreenshotShortcut] = useState(settings.screenshotShortcut)
   const [selectionShortcut, setSelectionShortcut] = useState(settings.selectionShortcut)
@@ -533,7 +540,7 @@ export function SettingsModal({
               checked={settings.autoScreenContext}
               onChange={(event) => void onChange({ autoScreenContext: event.target.checked })}
             />
-            <span>每次提问自动截取完整屏幕；模型支持图片时附带原图，否则使用 OCR 文字</span>
+            <span>提问时自动截取所选设备屏幕，已附图时跳过。纯文字模型使用 OCR 文字。</span>
           </label>
           <label className="check-row">
             <input
@@ -574,6 +581,16 @@ export function SettingsModal({
               <Download size={14} />
               导出数据
             </button>
+          </div>
+        </section>
+        <section>
+          <h4>软件更新 · {update?.version}</h4>
+          <label className="check-row"><input type="checkbox" checked={settings.autoUpdates!==false}
+            onChange={e=>void onChange({autoUpdates:e.target.checked})}/>从 GitHub 自动检查并下载，退出时安装</label>
+          <p>{downloading?'正在检查并下载更新…':update?.status}</p>
+          <div className="settings-actions">
+            <button className="ghost-button" disabled={downloading} onClick={()=>{setDownloading(true);void window.margin.updates.action('check').then(setUpdate).finally(()=>setDownloading(false))}}>检查更新</button>
+            {update?.ready&&<button className="primary-button" onClick={()=>void window.margin.updates.action('install').then(setUpdate)}>立即安装并重启</button>}
           </div>
         </section>
         <HistorySettings

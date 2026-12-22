@@ -1,3 +1,5 @@
+import type { Snapshot } from '../shared/sync'
+import { mergeMode, type Handoff, type Turn } from '../shared/handoff'
 import { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
 import type {
@@ -114,6 +116,9 @@ export class AppDatabase {
         summary TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS sync_activity (
+        id TEXT PRIMARY KEY, changed INTEGER NOT NULL, excluded INTEGER NOT NULL DEFAULT 0
+      );
       CREATE TABLE IF NOT EXISTS messages (
         id TEXT PRIMARY KEY,
         project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -434,9 +439,9 @@ export class AppDatabase {
     }
   }
 
-  createProject(kind: ProjectKind, title: string, author = ''): Project {
+  createProject(kind: ProjectKind, title: string, author = '', id: string = randomUUID()): Project {
     const project: Project = {
-      id: randomUUID(),
+      id,
       kind,
       title: title.trim() || (kind === 'english' ? '英语阅读' : '未命名文献'),
       author: author.trim(),
@@ -451,6 +456,7 @@ export class AppDatabase {
 
   deleteProject(id: string): void {
     if (id === 'english-reading') return
+    this.markActivity(id, true)
     this.db.prepare('DELETE FROM projects WHERE id = ?').run(id)
   }
 
@@ -607,6 +613,85 @@ export class AppDatabase {
         projectId
       )
     return this.getConversation(projectId)
+  }
+
+  markActivity(id:string,excluded=false,stamp=now()):void {
+    this.db.prepare('INSERT OR REPLACE INTO sync_activity(id,changed,excluded) VALUES(?,?,?)').run(id,stamp,Number(excluded))
+  }
+  syncExcluded(id:string):boolean {
+    return !!this.db.prepare('SELECT 1 FROM sync_activity WHERE id=? AND excluded=1').get(id)
+  }
+  snapshot(id:string):Snapshot|undefined {
+    if(!this.getProject(id))return
+    const packet=this.handoff(id)
+    if(!packet.turns.length)return
+    const row=this.db.prepare('SELECT changed FROM sync_activity WHERE id=?').get(id)
+    const fallback=row??this.db.prepare("SELECT MAX(created_at) AS changed FROM messages WHERE project_id=? AND status='complete'").get(id)
+    return {...packet,updated:Number(fallback?.changed??0)}
+  }
+  applySnapshot(next:Snapshot,previous:Snapshot|undefined,common:number):void {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const project=this.getProject(next.id)??this.createProject('literature',next.title,'',next.id)
+      if(previous && common<previous.turns.length){
+        // Preserve the local timeline, including reasoning and usage, without duplicating totals.
+        const backup=this.createProject('literature',previous.title+' · 本地冲突备份','', 'backup:'+randomUUID())
+        this.db.prepare('UPDATE messages SET project_id=?,conversation_id=? WHERE project_id=?')
+          .run(backup.id,this.getConversation(backup.id)?.id??null,next.id)
+        common=0
+      }
+      this.db.prepare('UPDATE projects SET title=? WHERE id=?').run(next.title,next.id)
+      let created=Math.max((this.listMessages(project.id).at(-1)?.createdAt??0)+1,
+        Math.min(now(),next.updated)-2*(next.turns.length-common))
+      for(const turn of next.turns.slice(common)){
+        for(const role of ['user','assistant'] as const)
+          this.addMessage({id:randomUUID(),projectId:next.id,role,model:turn.model,createdAt:created++,
+            status:'complete',content:role==='user'?turn.question:turn.answer})
+      }
+      this.markActivity(next.id,false,next.updated)
+      this.db.exec('COMMIT')
+    } catch(e){this.db.exec('ROLLBACK');throw e}
+  }
+
+  handoff(id: string): Handoff {
+    const messages = this.listContextMessages(id)
+    const turns: Turn[] = []
+    for (let i = 0; i < messages.length; i += 2) {
+      turns.push({ question: messages[i].content, answer: messages[i+1].content, model: messages[i+1].model ?? '' })
+    }
+    return { id, title: this.getProject(id)?.title ?? '', turns }
+  }
+
+  acceptHandoff(packet: Handoff): string {
+    const local = this.getProject(packet.id)
+    const existing = local ? this.handoff(packet.id).turns : []
+    const mode = mergeMode(existing, packet.turns)
+    if (mode === 'keep') return '电脑已包含这些问答'
+    if (mode === 'fork') {
+      // Reuse the matching branch when the tablet sends it again.
+      for (const branch of this.listProjects().filter(p => p.title === packet.title + ' · 平板分支')) {
+        const turns = this.handoff(branch.id).turns
+        if (turns.length && mergeMode(turns, packet.turns) === 'keep') return '电脑分支已包含这些问答'
+      }
+    }
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const fork = mode === 'fork'
+      const project = fork ? this.createProject('literature', packet.title + ' · 平板分支') :
+        local ?? this.createProject('literature', packet.title, '', packet.id)
+      let time = Math.max(now(), (this.listMessages(project.id).at(-1)?.createdAt ?? 0) + 1)
+      for (const turn of packet.turns.slice(fork ? 0 : existing.length)) {
+        for (const role of ['user','assistant'] as const) {
+          this.addMessage({ id: randomUUID(), projectId: project.id, role, model: turn.model,
+            createdAt: time++, status: 'complete', content: role === 'user' ? turn.question : turn.answer })
+        }
+      }
+      this.db.exec('COMMIT')
+      return fork ? '记录有分歧，已在电脑建立分支' : '已接续到电脑会话列表'
+    } catch (e) {
+      this.db.exec('ROLLBACK')
+      throw e
+    }
   }
 
   listContextMessages(projectId: string): ChatMessage[] {

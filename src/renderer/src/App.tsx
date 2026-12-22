@@ -1,3 +1,4 @@
+import type { Attachment } from '../../shared/api'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   BookOpen,
@@ -112,7 +113,7 @@ export default function App(): React.JSX.Element {
   const [noteDraft, setNoteDraft] = useState<{ initial?: Partial<Note> } | null>(null)
   const [noteView, setNoteView] = useState<Note | null>(null)
   const [vocabDraft, setVocabDraft] = useState<{ initial?: Partial<Vocab> } | null>(null)
-  const [pendingImage, setPendingImage] = useState<PendingImage | null>(null)
+  const [attachments, setAttachments] = useState<Attachment[]>([])
   const [captureChoice, setCaptureChoice] = useState<PendingImage | null>(null)
   const [excerpting, setExcerpting] = useState(false)
   const excerptingRef = useRef(false)
@@ -121,11 +122,11 @@ export default function App(): React.JSX.Element {
   const conversationRef = useRef<ApiConversation | null>(null)
   const settingsRef = useRef<SettingsType | null>(null)
   const activeSends = useRef(new Map<string, string>())
-  const drafts = useRef(new Map<string, { text: string; image: PendingImage | null }>())
+  const drafts = useRef(new Map<string, { text: string; files: Attachment[] }>())
   const composerRef = useRef('')
   const toastTimer = useRef<number | null>(null)
   const hideTimer = useRef<number | null>(null)
-  const pendingImageRef = useRef<PendingImage | null>(null)
+  const attachmentsRef = useRef<Attachment[]>([])
 
   useEffect(() => {
     activeIdRef.current = activeProjectId
@@ -144,9 +145,18 @@ export default function App(): React.JSX.Element {
     setComposer(text)
   }
 
-  function updatePendingImage(image: PendingImage | null): void {
-    pendingImageRef.current = image
-    setPendingImage(image)
+  function updateAttachments(files: Attachment[]): void {
+    attachmentsRef.current = files
+    setAttachments(files)
+  }
+
+  function addFiles(projectId: string, files: Attachment[]): void {
+    const draft = drafts.current.get(projectId)
+    const existing = projectId === activeIdRef.current ? attachmentsRef.current : draft?.files ?? []
+    if (existing.length + files.length > 8) return showToast('每次最多附加 8 个文件。', 'error')
+    const next = [...existing, ...files]
+    if (projectId === activeIdRef.current) updateAttachments(next)
+    else drafts.current.set(projectId, { text: draft?.text ?? '', files: next })
   }
 
   const activeProject = useMemo(
@@ -205,6 +215,17 @@ export default function App(): React.JSX.Element {
   }, [])
 
   useEffect(() => {
+    const offUpdate = window.margin.updates.onReady(text=>showToast(text))
+    const offReceived = window.margin.tablet.onReceived((id) => {
+      void window.margin.app.bootstrap().then((data) => {
+        setProjects(data.projects)
+        if (data.activeProjectId === id && id === activeIdRef.current && !activeSends.current.has(id)) {
+          setMessages(data.messages)
+          setMessagesHasMore(data.messagesHasMore)
+        }
+        if (id === activeIdRef.current) showToast('会话已更新')
+      })
+    })
     const offStream = window.margin.chat.onStream((event: StreamEvent) => {
       if (event.projectId !== activeIdRef.current) return
       setMessages((previous) => {
@@ -314,6 +335,8 @@ export default function App(): React.JSX.Element {
     })
 
     return () => {
+      offUpdate()
+      offReceived()
       offStream()
       offState()
       offCapture()
@@ -324,11 +347,11 @@ export default function App(): React.JSX.Element {
 
   async function switchProject(projectId: string): Promise<void> {
     const data = await window.margin.app.activateProject(projectId)
-    drafts.current.set(activeIdRef.current, { text: composerRef.current, image: pendingImageRef.current })
+    drafts.current.set(activeIdRef.current, { text: composerRef.current, files: attachmentsRef.current })
     applyBootstrap(data)
     const draft = drafts.current.get(projectId)
     updateComposer(draft?.text ?? '')
-    updatePendingImage(draft?.image ?? null)
+    updateAttachments(draft?.files ?? [])
     setTab('chat')
     setRailPanel(null)
   }
@@ -336,10 +359,10 @@ export default function App(): React.JSX.Element {
   async function performSend(
     text: string,
     displayText?: string,
-    imageDataUrl?: string,
+    files: Attachment[] = [],
     webSearch = false
   ): Promise<boolean> {
-    const clean = text.trim() || (imageDataUrl ? '请看这张截图。' : '')
+    const clean = text.trim() || (files.length ? '请分析附件。' : '')
     const projectId = activeIdRef.current
     if (!clean || activeSends.current.has(projectId)) return false
     if (!conversationRef.current) {
@@ -350,26 +373,26 @@ export default function App(): React.JSX.Element {
     const assistantId = crypto.randomUUID()
     const submittedDraft = {
       text: composerRef.current,
-      image: imageDataUrl ? pendingImageRef.current : null
+      files
     }
     activeSends.current.set(projectId, assistantId)
     updateComposer('')
-    if (submittedDraft.image) updatePendingImage(null)
+    if (files.length) updateAttachments([])
 
     function restoreDraft(): void {
       if (activeIdRef.current === projectId) {
         if (!composerRef.current) updateComposer(submittedDraft.text)
-        if (!pendingImageRef.current && composerRef.current === submittedDraft.text && submittedDraft.image) {
-          updatePendingImage(submittedDraft.image)
+        if (!attachmentsRef.current.length && files.length) {
+          updateAttachments(files)
         }
       } else {
         const draft = drafts.current.get(projectId)
-        if (!draft?.text && !draft?.image) drafts.current.set(projectId, submittedDraft)
+        if (!draft?.text && !draft?.files.length) drafts.current.set(projectId, submittedDraft)
       }
     }
     const userId = crypto.randomUUID()
     const timestamp = Date.now()
-    const shownText = displayText?.trim() || clean
+    const shownText = [displayText?.trim() || clean, ...files.map((file) => '📎 ' + file.name)].join('\n')
     setMessages((previous) => [
       ...previous,
       {
@@ -401,7 +424,7 @@ export default function App(): React.JSX.Element {
         displayText: shownText,
         assistantId,
         userId,
-        imageDataUrl,
+        attachments: files,
         webSearch
       })
       if (!result.ok) restoreDraft()
@@ -446,10 +469,7 @@ export default function App(): React.JSX.Element {
 
   async function requestSend(webSearch = false): Promise<boolean> {
     const text = composerRef.current.trim()
-    const imageDataUrl = pendingImageRef.current?.dataUrl
-    if (!text && !imageDataUrl) return false
-    const sendText = text || '请看这张截图。'
-    return performSend(sendText, undefined, imageDataUrl, webSearch)
+    return performSend(text, undefined, attachmentsRef.current, webSearch)
   }
 
   async function stopGeneration(): Promise<void> {
@@ -657,7 +677,7 @@ export default function App(): React.JSX.Element {
     if (nextProject !== activeIdRef.current) {
       const draft = drafts.current.get(nextProject)
       updateComposer(draft?.text ?? '')
-      updatePendingImage(draft?.image ?? null)
+      updateAttachments(draft?.files ?? [])
     }
     applyBootstrap(data)
     showToast('项目及其本地对话已删除')
@@ -893,6 +913,8 @@ export default function App(): React.JSX.Element {
             onDelete={requestDeleteProject}
             providers={apiProviders}
             activeProvider={activeProvider}
+            settings={settings}
+            updateSettings={updateSettings}
           />
           {tab === 'chat' && (
             <ChatView
@@ -904,8 +926,11 @@ export default function App(): React.JSX.Element {
               sending={sending}
               composer={composer}
               apiReady={status.phase === 'ready'}
-              pendingImage={pendingImage}
-              onRemoveImage={() => updatePendingImage(null)}
+              attachments={attachments}
+              onFiles={(files) => addFiles(activeProjectId, files)}
+              onRemove={(index) => updateAttachments(attachments.filter((_, i) => i !== index))}
+              source={!settings.autoScreenContext ? '关闭' : settings.screenDevice === 'tablet' ? '平板' : '本机'}
+              onDevice={() => setRailPanel('devices')}
               onComposerChange={updateComposer}
               onSend={requestSend}
               canSearch={Boolean(activeProvider && supportsWebSearch(activeProvider))}
@@ -1134,7 +1159,7 @@ export default function App(): React.JSX.Element {
               onClick={() => {
                 const image = captureChoice
                 setCaptureChoice(null)
-                updatePendingImage(image)
+                addFiles(activeIdRef.current, [{ kind: 'image', name: '截图.jpg', dataUrl: image.dataUrl }])
                 setTab('chat')
                 showToast('截图已附加，输入问题后发送。')
                 window.setTimeout(
