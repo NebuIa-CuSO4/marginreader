@@ -1,5 +1,5 @@
 import type { Snapshot } from '../shared/sync'
-import { mergeMode, type Handoff, type Turn } from '../shared/handoff'
+import { mergeMode, type Handoff } from '../shared/handoff'
 import { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
 import type {
@@ -195,6 +195,7 @@ export class AppDatabase {
     const messageColumns = this.db.prepare('PRAGMA table_info(messages)').all() as unknown as Array<{
       name: string
     }>
+    if (!messageColumns.some(column=>column.name==='context_cycle')) this.db.exec('ALTER TABLE messages ADD COLUMN context_cycle TEXT')
     if (!messageColumns.some(column=>column.name==='reading_memory')) this.db.exec('ALTER TABLE messages ADD COLUMN reading_memory TEXT')
     if (!messageColumns.some((column) => column.name === 'reasoning')) {
       this.db.exec("ALTER TABLE messages ADD COLUMN reasoning TEXT NOT NULL DEFAULT ''")
@@ -624,7 +625,7 @@ export class AppDatabase {
   }
   snapshot(id:string):Snapshot|undefined {
     if(!this.getProject(id))return
-    const packet=this.handoff(id)
+    const packet=this.handoff(id,true)
     if(!packet.turns.length)return
     const row=this.db.prepare('SELECT changed FROM sync_activity WHERE id=?').get(id)
     const fallback=row??this.db.prepare("SELECT MAX(created_at) AS changed FROM messages WHERE project_id=? AND status='complete'").get(id)
@@ -645,20 +646,22 @@ export class AppDatabase {
       let created=Math.max((this.listMessages(project.id).at(-1)?.createdAt??0)+1,
         Math.min(now(),next.updated)-2*(next.turns.length-common))
       for(const turn of next.turns.slice(common)){
+        const userId=randomUUID()
         for(const role of ['user','assistant'] as const)
-          this.addMessage({id:randomUUID(),projectId:next.id,role,model:turn.model,createdAt:created++,
+          this.addMessage({id:role==='user'?userId:randomUUID(),projectId:next.id,role,model:turn.model,createdAt:created++,
             status:'complete',content:role==='user'?turn.question:turn.answer})
+        if(turn.cycle)this.saveCycle(userId,turn.cycle)
       }
       this.markActivity(next.id,false,next.updated)
       this.db.exec('COMMIT')
     } catch(e){this.db.exec('ROLLBACK');throw e}
   }
 
-  handoff(id: string): Handoff {
-    const messages = this.listContextMessages(id)
-    const turns: Turn[] = []
+  handoff(id: string, sync=false): Handoff {
+    const messages = this.listContextMessages(id,false,sync)
+    const turns: Snapshot['turns'] = []
     for (let i = 0; i < messages.length; i += 2) {
-      turns.push({ question: messages[i].content, answer: messages[i+1].content, model: messages[i+1].model ?? '' })
+      turns.push({ ...(sync&&i===messages.length-2&&messages[i].cycle?{cycle:messages[i].cycle}:{}),question: messages[i].content, answer: messages[i+1].content, model: messages[i+1].model ?? '' })
     }
     return { id, title: this.getProject(id)?.title ?? '', turns }
   }
@@ -695,22 +698,26 @@ export class AppDatabase {
     }
   }
 
+  saveCycle(id:string,cycle:import('../shared/contextBudget').Cycle) {
+    this.db.prepare('UPDATE messages SET context_cycle=? WHERE id=?').run(JSON.stringify(cycle),id)
+  }
+
   saveReading(id:string,memory:import('../shared/reading').Memory) {
     this.db.prepare('UPDATE messages SET reading_memory=? WHERE id=?').run(JSON.stringify(memory),id)
   }
 
-  listContextMessages(projectId: string, includeMemory=false): (ChatMessage & {memory?:import('../shared/reading').Memory})[] {
+  listContextMessages(projectId: string, includeMemory=false, includeCycle=includeMemory): (ChatMessage & {memory?:import('../shared/reading').Memory;cycle?:import('../shared/contextBudget').Cycle})[] {
     const rows = this.db
       .prepare(
         `SELECT id,project_id,role,content,status,model,created_at,conversation_id
-         ${includeMemory?',reading_memory':''} FROM messages
+         ${includeMemory?',reading_memory':''}${includeCycle?',context_cycle':''} FROM messages
          WHERE project_id = ? AND status = 'complete'
            AND role IN ('user', 'assistant')
            AND TRIM(content) <> ''
          ORDER BY created_at ASC, id ASC`
       )
       .all(projectId) as unknown as Array<Record<string, unknown>>
-    const messages = rows.map(row => ({...this.mapMessage(row),...(includeMemory && row.reading_memory ? {memory:JSON.parse(String(row.reading_memory))}: {})}))
+    const messages = rows.map(row => ({...this.mapMessage(row),...(row.context_cycle?{cycle:JSON.parse(String(row.context_cycle))}:{}),...(includeMemory && row.reading_memory ? {memory:JSON.parse(String(row.reading_memory))}: {})}))
     const context: ChatMessage[] = []
     for (let index = 0; index < messages.length; index += 1) {
       const message = messages[index]

@@ -104,6 +104,7 @@ final class ReaderApi {
         StringBuilder text=new StringBuilder(),thought=new StringBuilder();
         long last=0;
         boolean done=false;
+        JSONObject counts=new JSONObject();
         try (Response res=call.execute()) {
             if(plus && (res.code()==401||res.code()==403))throw new Exception("请重新登录 ChatGPT 并确认订阅权限");
             if(plus && res.code()==402)throw new Exception("ChatGPT 计划用量不足");
@@ -148,6 +149,13 @@ final class ReaderApi {
                     else if(type.equals("response.reasoning_summary_text.delta"))thought.append(chunk.optString("delta"));
                     else continue;
                 }else{
+                JSONObject usage=chunk.optJSONObject("usage");
+                if(usage!=null && usage.optInt("prompt_tokens",0)>0){
+                    counts.put("prompt",usage.getInt("prompt_tokens"));
+                    JSONObject details=usage.optJSONObject("prompt_tokens_details");
+                    int hits=usage.optInt("prompt_cache_hit_tokens",details==null?-1:details.optInt("cached_tokens",-1));
+                    if(hits>=0)counts.put("hit",hits);
+                }
                 JSONArray choices=chunk.optJSONArray("choices");
                 if (choices==null || choices.length()==0) continue;
                 JSONObject choice=choices.getJSONObject(0);
@@ -166,7 +174,7 @@ final class ReaderApi {
             }
             answer.append(text); reason.append(thought);
             if (!done || answer.length()==0) throw new Exception("回答不完整，请重试或检查模型流式输出能力");
-            return new JSONObject().put("answer",answer.toString()).put("reason",reason.toString()).put("refs",pages);
+            return counts.put("answer",answer.toString()).put("reason",reason.toString()).put("refs",pages);
         } finally { generation=null; }
     }
     JSONObject transfer(JSONObject pair,JSONObject data) throws Exception {

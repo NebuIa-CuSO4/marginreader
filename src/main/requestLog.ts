@@ -1,4 +1,4 @@
-import { instructions, prior, type Prefs, type Memory } from '../shared/reading'
+import { instructions, prepareHistory, type Prefs, type Memory } from '../shared/reading'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -20,8 +20,8 @@ export function systemPrompt(projectTitle: string): string {
   return instructions
 }
 
-type Past = ChatMessage & { memory?: Memory }
-type Options = { prefs: Prefs; scope: string; cloud: boolean }
+type Past = ChatMessage & { memory?: Memory; cycle?: import('../shared/contextBudget').Cycle }
+type Options = { prefs: Prefs; scope: string; cloud: boolean; official?: boolean }
 
 function buildRequestMessages(
   projectTitle: string,
@@ -29,15 +29,26 @@ function buildRequestMessages(
   userText: string,
   images: string[],
   options: Options,
-): ApiMessage[] {
+  model: string,
+) {
   const turns = []
   for (let i = 0; i + 1 < history.length; i += 2) {
-    turns.push({ question: history[i].content, answer: history[i + 1].content, memory: history[i].memory })
+    turns.push({
+      question: history[i].content,
+      answer: history[i + 1].content,
+      memory: history[i].memory,
+      cycle: history[i].cycle,
+    })
   }
-  const result: ApiMessage[] = [
-    { role: 'system', content: systemPrompt(projectTitle) },
-    ...prior(turns, userText, options.prefs, options.scope, options.cloud),
-  ]
+  const { messages, cycle } = prepareHistory(
+    turns,
+    userText,
+    options.prefs,
+    options.scope,
+    options.cloud,
+    options.official ? model : '',
+  )
+  const result: ApiMessage[] = [{ role: 'system', content: systemPrompt(projectTitle) }, ...messages]
   result.push({
     role: 'user',
     content: images.length
@@ -47,7 +58,7 @@ function buildRequestMessages(
         ]
       : userText,
   })
-  return result
+  return { messages: result, cycle }
 }
 
 export function describeRequest(messages: ApiMessage[]): ChatRequestLog['request'] {
@@ -189,7 +200,7 @@ export function buildRequest(
     imageOmitted = images.length > 0 && !ocrApplied
     outgoing = []
   }
-  const messages = buildRequestMessages(projectTitle, history, apiText, outgoing, options)
+  const { messages, cycle } = buildRequestMessages(projectTitle, history, apiText, outgoing, options, model)
   const normal = new Set(history.map((m) => m.content))
   const safe = messages.map((m, i) =>
     i === 0 || i === messages.length - 1 || (typeof m.content === 'string' && normal.has(m.content))
@@ -214,8 +225,9 @@ export function buildRequest(
     trim: {
       historyCount: history.length,
       sentMessageCount: messages.length,
-      charLimit: MAX_MESSAGE_CHARS,
-      messageLimit: MAX_CONTEXT_MESSAGES,
+      cycle,
+      charLimit: cycle ? 0 : MAX_MESSAGE_CHARS,
+      messageLimit: cycle ? 0 : MAX_CONTEXT_MESSAGES,
     },
     request: describeRequest(safe),
     images,

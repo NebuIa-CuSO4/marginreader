@@ -109,6 +109,16 @@ const fs = require('fs'),
     }
     await page.setViewportSize({ width: 430, height: 760 })
     await b('配置 API').click()
+    const adaptive = page.getByLabel('按 Token 预算自动压缩')
+    assert.ok(await adaptive.isChecked())
+    await adaptive.click()
+    await page.waitForFunction(() =>
+      JSON.parse(localStorage.items).some((v) => v.type === 'reading' && v.prefs.adaptive === false),
+    )
+    await adaptive.click()
+    await page.waitForFunction(() =>
+      JSON.parse(localStorage.items).some((v) => v.type === 'reading' && v.prefs.adaptive === true),
+    )
     const menu = page.getByLabel('阅读模式')
     assert.equal(await menu.inputValue(), 'balanced')
     for (const mode of ['continuous', 'private', 'balanced']) {

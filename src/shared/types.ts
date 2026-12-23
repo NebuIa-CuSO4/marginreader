@@ -250,6 +250,7 @@ export interface ChatRequestLog {
   imageOmitted: boolean
   ocrApplied: boolean
   trim: {
+    cycle?:import('./contextBudget').Cycle
     historyCount: number
     sentMessageCount: number
     charLimit: number

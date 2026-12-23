@@ -11,6 +11,20 @@ export function ReadingOptions({
 }) {
   return (
     <section>
+      <h4>DeepSeek 对话历史</h4>
+      <label className="check-row">
+        <input
+          type="checkbox"
+          disabled={disabled}
+          checked={value.adaptive !== false}
+          onChange={(e) => change({ ...value, adaptive: e.target.checked })}
+        />
+        按 Token 预算自动压缩
+      </label>
+      <p>
+        官方 Flash 和 Pro 按历史增长与缓存表现调整预算。达到上限后保留约 2 万 Token
+        的近期问答和更早摘录。只影响发送内容，本机历史完整保留。关闭后恢复原有轮数限制。
+      </p>
       <h4>截图与附件记忆</h4>
       <label>
         阅读模式

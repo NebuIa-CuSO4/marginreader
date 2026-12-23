@@ -1,3 +1,4 @@
+import {sample} from '../shared/contextBudget'
 import {askNote,defaults as readingDefaults,remember,visible} from '../shared/reading'
 import {uploadPages} from './pageFiles'
 import {startUpdates} from './updates'
@@ -586,7 +587,7 @@ function registerIpc(): void {
           screenContextApplied,
           ocrText,
           { id: provider.id, name: provider.name, supportsVision: vision },
-          model, {prefs,scope,cloud}
+          model, {prefs,scope,cloud,official:isOfficialDeepSeek(provider)}
         )
         if (files.length || built.ocrApplied || summarize) {
           // Keep source files out of the request log, including its structured message copy.
@@ -690,6 +691,8 @@ function registerIpc(): void {
             (status) => { log.searchStatus = status; emitDelta() }
           )
           const saved=remember(prefs,scope,result.content,built.apiText,!!files.length,built.ocrApplied,summarize,refs)
+          const cycle=sample(log.trim.cycle,result.usage?.promptTokens,result.usage?.cachedPromptTokens)
+          if(cycle)db.saveCycle(userMessage.id,cycle)
           if(saved.memory)db.saveReading(userMessage.id,saved.memory)
           result.content=saved.answer
           db.updateMessage(userMessage.id, displayText, 'complete')

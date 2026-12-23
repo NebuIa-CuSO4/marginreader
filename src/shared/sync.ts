@@ -1,7 +1,9 @@
+import type { Cycle } from './contextBudget'
 import type { Handoff, Turn } from './handoff'
 
 // Only complete text pairs cross this boundary. Never spread a database record into a frame.
 export interface Snapshot extends Handoff {
+  turns: (Turn & { cycle?: Cycle })[]
   updated: number
 }
 export interface Summary {
@@ -13,6 +15,7 @@ export interface Summary {
 export interface Patch extends Summary {
   title: string
   base: string
+  window?: { start: number; limit: number }
   turns: Turn[]
 }
 export type Frame =
@@ -52,9 +55,14 @@ export function compare(a: Summary, b: Summary) {
   return a.updated - b.updated || a.count - b.count || (a.hash > b.hash ? 1 : a.hash < b.hash ? -1 : 0)
 }
 export async function delta(s: Snapshot, other?: Summary): Promise<Patch> {
+  // Optional window hint is not part of the text digest, keeping older peers compatible.
+  const cycle = s.turns[s.turns.length - 1]?.cycle
   const match = other && other.count <= s.turns.length && (await summary(s, other.count)).hash === other.hash
   return {
     ...(await summary(s)),
+    ...(cycle && cycle.count === s.turns.length - 1
+      ? { window: { start: cycle.start, limit: cycle.limit } }
+      : {}),
     title: s.title,
     base: match ? other.hash : '',
     turns: s.turns.slice(match ? other.count : 0).map(clean),
@@ -134,10 +142,31 @@ export class SyncPeer {
       this.send({ op: 'get', id: p.id })
       return
     }
-    const turns = [...(p.base ? local!.turns : []), ...p.turns.map(clean)]
+    const turns: Snapshot['turns'] = [...(p.base ? local!.turns : []), ...p.turns.map(clean)]
     const next = { id: p.id, updated: p.updated, title: p.title, turns }
     if (!turns.length || turns.length !== p.count || (await summary(next)).hash !== p.hash)
       throw Error('同步内容不完整')
+    const w = p.window
+    if (
+      w &&
+      p.turns.length &&
+      Number.isSafeInteger(w.start) &&
+      w.start >= 0 &&
+      w.start < turns.length &&
+      Number.isSafeInteger(w.limit) &&
+      w.limit >= 30000 &&
+      w.limit <= 120000
+    ) {
+      const last = turns[turns.length - 1]
+      last.cycle = {
+        model: last.model,
+        count: turns.length - 1,
+        start: w.start,
+        limit: w.limit,
+        tokens: 0,
+        compacted: false,
+      }
+    }
     const latest = db.read(p.id)
     if (
       db.excluded(p.id) ||

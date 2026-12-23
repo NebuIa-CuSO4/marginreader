@@ -1,3 +1,4 @@
+import { sample } from '../../src/shared/contextBudget'
 import { ReadingOptions } from '../../src/shared/ReadingOptions'
 import { defaults as readingDefaults, visible, remember, type Ref } from '../../src/shared/reading'
 import { SyncPeer, type Frame } from '../../src/shared/sync'
@@ -356,15 +357,17 @@ function App() {
       if (canceled.current) throw Error('已停止')
       const { reading, ...payload } = request(profile, history, question, attached, search, prefs)
       let partial = ''
-      const result = await call<{ answer: string; reason: string; refs?: Ref[] }>(
-        'chat',
-        payload,
-        (a, b) => {
-          partial += a
-          const answer = reading.summarize ? visible(partial) : partial
-          setStream((v) => (v ? { ...v, answer, reason: v.reason + b } : v))
-        },
-      )
+      const result = await call<{
+        answer: string
+        reason: string
+        refs?: Ref[]
+        prompt?: number
+        hit?: number
+      }>('chat', payload, (a, b) => {
+        partial += a
+        const answer = reading.summarize ? visible(partial) : partial
+        setStream((v) => (v ? { ...v, answer, reason: v.reason + b } : v))
+      })
       const saved = remember(
         prefs,
         reading.scope,
@@ -392,6 +395,7 @@ function App() {
           question: shown,
           model: profile.model,
           reason: result.reason,
+          cycle: sample(reading.cycle, result.prompt, result.hit),
           ...saved,
         },
         { type: 'choice', id: 'choice', room: active, profile: provider },

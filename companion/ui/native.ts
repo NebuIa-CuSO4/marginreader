@@ -1,8 +1,9 @@
-import { askNote, prior, instructions, type Memory, type Prefs } from '../../src/shared/reading'
+import { askNote, prepareHistory, instructions, type Memory, type Prefs } from '../../src/shared/reading'
 import type { Attachment } from '../../src/shared/api'
 import type { Turn } from '../../src/shared/handoff'
 export type Room = { id: string; type: 'room'; title: string; updated: number }
 export type Message = Turn & {
+  cycle?: import('../../src/shared/contextBudget').Cycle
   memory?: Memory
   id: string
   type: 'turn'
@@ -198,8 +199,15 @@ export function request(
     profile.model === 'deepseek-flash' &&
     profile.vision
   const scope = profile.id + '|' + profile.url
-  const context = prior(history, text, prefs, scope, cloud)
-  const reading = { text, scope, summarize, code: !!code }
+  const { messages: context, cycle } = prepareHistory(
+    history,
+    text,
+    prefs,
+    scope,
+    cloud,
+    profile.url === deep ? profile.model : '',
+  )
+  const reading = { cycle, text, scope, summarize, code: !!code }
   const content = images.length
     ? [{ type: 'text', text }, ...images.map((f) => ({ type: 'image_url', image_url: { url: f.dataUrl } }))]
     : text

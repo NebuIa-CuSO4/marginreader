@@ -332,3 +332,82 @@ test('desktop request restores local text without copying it into the log', () =
   assert.equal(built.messages[1].content, 'OCR-PRIVATE')
   assert.ok(!JSON.stringify(log).includes('OCR-PRIVATE'))
 })
+
+test('Flash and Pro optimize input price, retain complete rounds and freeze the prefix', () => {
+  const { optimalLimit, plan, sample } = source(path.join(__dirname, '../src/shared/contextBudget.ts'))
+  assert.equal(optimalLimit(50, 1000, 0), 64000)
+  assert.equal(optimalLimit(30, 1000, 0), 54000)
+  assert.equal(optimalLimit(50, 1000, 0.05), 43000)
+  const turns = []
+  const drops = []
+  for (let i = 0; i < 278; i++) {
+    const c = plan(turns, 'deepseek-flash')
+    if (c.compacted) drops.push(i)
+    if (i >= 65 && i <= 109) assert.equal(c.start, 46)
+    if (i === 65) assert.equal(c.tokens, 20000)
+    assert.ok(c.tokens <= 64000)
+    turns.push({ tokens: 1000, cycle: sample(c, c.tokens + 2100, c.compacted ? 0 : c.tokens) })
+  }
+  assert.deepEqual(drops, [65, 110, 155, 200, 245])
+  assert.equal(sample(turns[65].cycle, 22100, 0).miss, undefined)
+  assert.equal(sample(turns[66].cycle, 23100, 0).miss, true)
+  assert.equal(sample(plan(turns.slice(0, 66), 'deepseek-flash'), 23100, undefined).miss, undefined)
+  const unreliable = turns.slice(0, 65).map((t) => ({ ...t, cycle: { ...t.cycle, miss: true } }))
+  assert.equal(plan(unreliable, 'deepseek-flash').limit, 30000)
+  assert.equal(plan(turns.slice(0, 54), 'deepseek-v4-pro').compacted, false)
+  assert.equal(plan(turns.slice(0, 55), 'deepseek-v4-pro').compacted, true)
+})
+test('adaptive histories stay stable beyond 30 rounds, legacy providers retain their caps', () => {
+  const { prepareHistory, defaults } = source(path.join(__dirname, '../src/shared/reading.ts'))
+  const turns = Array.from({ length: 100 }, (_, i) => ({ question: '问' + i, answer: '答'.repeat(100) }))
+  const run = (h, p = defaults, model = 'deepseek-flash') => prepareHistory(h, '?', p, 'd', false, model)
+  assert.equal(run(turns).messages.length, 200)
+  assert.equal(run(turns, defaults, 'other').messages.length, 58)
+  assert.equal(run(turns, { ...defaults, adaptive: false }).messages.length, 58)
+  const big = turns.map((t) => ({ ...t, answer: '字'.repeat(2500) }))
+  const first = run(big)
+  assert.ok(first.cycle.compacted)
+  const next = run([...big, { ...turns[0], cycle: first.cycle }])
+  assert.deepEqual(next.messages.slice(0, -2), first.messages)
+  assert.ok(!next.cycle.compacted)
+  assert.equal(next.cycle.start, first.cycle.start)
+  assert.equal(big.length, 100)
+})
+test('paired sync conveys only the current numeric boundary, not local cache samples', async (t) => {
+  const { SyncPeer, delta } = source(path.join(__dirname, '../src/shared/sync.ts'))
+  const { AppDatabase } = source(path.join(__dirname, '../src/main/database.ts'))
+  const db = new AppDatabase(':memory:')
+  t.after(() => db.close())
+  const id = require('crypto').randomUUID()
+  const turn = { question: 'q', answer: 'a', model: 'deepseek-flash' }
+  const cycle = {
+    model: turn.model,
+    count: 1,
+    start: 1,
+    limit: 54000,
+    tokens: 15000,
+    compacted: false,
+    miss: true,
+  }
+  const patch = await delta({
+    id,
+    title: 'test',
+    updated: 1,
+    turns: [turn, { ...turn, cycle, memory: { note: 'private' } }],
+  })
+  assert.deepEqual(patch.window, { start: 1, limit: 54000 })
+  assert.ok(!JSON.stringify(patch).match(/private|miss|15000/))
+  const peer = new SyncPeer(
+    {
+      ids: () => [],
+      read: (k) => db.snapshot(k),
+      excluded: () => false,
+      apply: async (...args) => db.applySnapshot(...args),
+    },
+    () => {},
+  )
+  await peer.receive({ op: 'patch', patch })
+  assert.equal(db.listContextMessages(id, true)[2].cycle.limit, 54000)
+  assert.deepEqual((await delta(db.snapshot(id))).window, patch.window)
+  assert.equal(db.handoff(id).turns[1].cycle, undefined)
+})

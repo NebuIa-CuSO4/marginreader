@@ -312,8 +312,9 @@ export function InspectorPage({ projectId }: { projectId: string }): React.JSX.E
                           录制说明：显示文字 {selected.displayText.length} 字 · 实际发送 {selected.apiText.length} 字
                         </span>
                         <span>
-                          历史 {selected.trim.historyCount} 条 → 发送 {selected.trim.sentMessageCount} 条 · 上限{' '}
-                          {selected.trim.messageLimit} 条 / {selected.trim.charLimit} 字
+                          历史 {selected.trim.historyCount} 条 → 发送 {selected.trim.sentMessageCount} 条
+                          {selected.trim.cycle ? <> · 历史约 {selected.trim.cycle.tokens.toLocaleString()} / {selected.trim.cycle.limit.toLocaleString()} Token · {selected.trim.cycle.compacted?'本轮压缩':'沿用预算'} · 保留 {selected.trim.cycle.count-selected.trim.cycle.start} 轮完整问答</> :
+                          <> · 上限 {selected.trim.messageLimit} 条 / {selected.trim.charLimit} 字</>}
                         </span>
                         {selected.imageAttached && <span>图片已作为多模态内容发送</span>}
                         {selected.ocrApplied && <span>模型不支持图片，已改用 OCR 文字</span>}

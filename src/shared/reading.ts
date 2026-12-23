@@ -1,11 +1,12 @@
+import { estimate, plan, priceRatio, type Cycle } from './contextBudget'
 import { stripVocabBlock } from './vocab'
 
 export type Mode = 'private' | 'balanced' | 'continuous'
-export type Prefs = { mode: Mode; keepCode: boolean }
+export type Prefs = { mode: Mode; keepCode: boolean; adaptive?: boolean }
 export const defaults: Prefs = { mode: 'balanced', keepCode: false }
 export type Ref = { id: string; expires: number }
 export type Memory = { scope: string; text?: string; code?: boolean; note?: string; refs?: Ref[] }
-export type HistoryTurn = { question: string; answer: string; memory?: Memory }
+export type HistoryTurn = { question: string; answer: string; cycle?: Cycle; memory?: Memory }
 export const instructions = '你是页边 Margin，中文阅读与学习助手。回答清晰准确，使用 Markdown 和 LaTeX。'
 const marker = '[[MARGIN_PAGE]]'
 export const askNote =
@@ -61,11 +62,24 @@ export function prior(
   cloud: boolean,
   now = Date.now(),
 ) {
-  const out: Prior[] = []
+  return prepareHistory(history, text, p, scope, cloud, '', now).messages
+}
+export function prepareHistory(
+  history: HistoryTurn[],
+  text: string,
+  p: Prefs,
+  scope: string,
+  cloud: boolean,
+  model: string,
+  now = Date.now(),
+) {
+  const adaptive = p.adaptive !== false && priceRatio(model) > 0
+  const rows: { tokens: number; cycle?: Cycle; pair: Prior[] }[] = []
+  let scanned = 0
   let budget = 69500 - text.length,
     images = 0
   // Drop older turns in groups of six to avoid shifting the prefix on every new turn.
-  const boundary = Math.max(0, Math.ceil((history.length - 30) / 6) * 6)
+  const boundary = adaptive ? 0 : Math.max(0, Math.ceil((history.length - 30) / 6) * 6)
   let start = history.length
   while (start > boundary) {
     const t = history[start - 1]
@@ -87,19 +101,33 @@ export function prior(
           : original
       : t.question
     const a = stripVocabBlock(t.answer) + (m?.note ? '\n' + marker + ' ' + m.note : '')
-    if (q.length + a.length > budget) break
-    budget -= q.length + a.length
+    if (!adaptive && q.length + a.length > budget) break
+    if (!adaptive) budget -= q.length + a.length
     images += refs?.length ?? 0
-    out.unshift(
-      {
-        role: 'user',
-        content: refs
-          ? [{ type: 'text', text: q }, ...refs.map((r) => ({ type: 'file' as const, file_id: r.id }))]
-          : q,
-      },
-      { role: 'assistant', content: a },
-    )
+    const tokens = adaptive ? estimate(q) + estimate(a) + 10 + 2000 * (refs?.length ?? 0) : 0
+    rows.push({
+      tokens,
+      cycle: t.cycle,
+      pair: [
+        {
+          role: 'user',
+          content: refs
+            ? [{ type: 'text', text: q }, ...refs.map((r) => ({ type: 'file' as const, file_id: r.id }))]
+            : q,
+        },
+        { role: 'assistant', content: a },
+      ],
+    })
     start--
+    scanned += tokens
+    if (scanned > 120000) break
+  }
+  rows.reverse()
+  const cycle = adaptive ? plan(rows, model, start) : undefined
+  const out = rows.slice((cycle?.start ?? start) - start).flatMap((row) => row.pair)
+  if (cycle) {
+    start = cycle.start
+    budget = 1220
   }
   // Keep a stable excerpt of older visible Q&A in blocks, without an extra model call.
   if (start > 0 && budget > 240) {
@@ -114,5 +142,5 @@ export function prior(
       { role: 'assistant', content: '已了解。' },
     )
   }
-  return out
+  return { messages: out, cycle }
 }
