@@ -70,7 +70,7 @@ const fs = require('fs'),
           window.receive(-1, [id, '流式输出', '思考'])
           send({
             answer:
-              '**公式** $x^2$。' +
+              '**公式**\\n\\[\\begin{cases}\\na&=1\\\\[4pt]\\nb&=2\\n\\end{cases}\\]' +
               (JSON.stringify(params.body).includes('[[MARGIN_PAGE]]')
                 ? '\n[[MARGIN_PAGE]] 测试教材摘要'
                 : ''),
@@ -137,7 +137,8 @@ const fs = require('fs'),
     await page.locator('.rows img').waitFor()
     await page.locator('footer textarea').fill('解释公式')
     await page.locator('button[title=发送]').click()
-    await page.locator('.katex').first().waitFor()
+    await page.locator('.katex .mtable').first().waitFor()
+    assert.equal(await page.locator('.katex-error').count(), 0)
     assert.equal(await page.evaluate(() => window.body.messages.at(-1).content.length), 2)
     assert(!(await page.evaluate(() => localStorage.items.includes('import type'))))
     assert.equal(await page.evaluate(() => document.body.innerText.includes('测试教材摘要')), false)
@@ -145,7 +146,8 @@ const fs = require('fs'),
     await b('存笔记').click()
     await page.waitForTimeout(150)
     await page.reload()
-    await page.locator('.katex').first().waitFor()
+    await page.locator('.katex .mtable').first().waitFor()
+    assert.equal(await page.locator('.katex-error').count(), 0)
     await page.locator('[title=取图]').click()
     await b('附加').click()
     await page.locator('.rows img').waitFor()

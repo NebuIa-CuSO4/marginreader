@@ -67,7 +67,7 @@ const CODE_UI_LABEL = /^(复制|下载|复制代码|下载代码|Copy|Download)(
 const BLOCK_MARKER = /^(#{1,6}\s|>|\s*[-*+]\s|\s*\d+[.)]\s|\||```|~~~|<|!?\[|>>|\$\$)/
 
 /** Environments that are valid inside [ ... ] (already in display math). */
-const MATH_ENV = /^\s*\\(?:begin|end)\{(?:matrix|bmatrix|pmatrix|vmatrix|Vmatrix|smallmatrix|cases|array|aligned|gathered|split|align|alignedat|dcases|rcases)(?:\*)?\}/
+const MATH_ENV = /^\s*\\(?:begin|end)\{(?:matrix|bmatrix|Bmatrix|pmatrix|vmatrix|Vmatrix|smallmatrix|cases|array|aligned|gathered|split|align|alignedat|dcases|rcases|gather|eqnarray)(?:\*)?\}/
 
 /** Prose, list, table or code lines are never converted into display math. */
 function isProseLine(trimmed: string): boolean {
@@ -101,10 +101,13 @@ export function normalizeMathMarkdown(markdown: string): string {
     .replace(/\$\$[\s\S]*?\$\$/g, (match) => protect(match))
 
   text = stripCodeToolbarLabels(text)
-  // Some copied answers contain double-escaped delimiters (\\( ... \\)).
-  text = text.replace(/\\{2,}(?=[()[\]])/g, '\\')
-  text = text.replace(/\\\[([\s\S]*?)\\\]/g, (_match, body: string) => `\n$$\n${body.trim()}\n$$\n`)
-  text = text.replace(/\\\(([\s\S]*?)\\\)/g, (match, body: string) => `$${body.trim()}$`)
+  // Match paired delimiters together. Backslashes inside the body belong to
+  // TeX, including row breaks with spacing (\\[4pt]) and rows starting with (.
+  text = text.replace(
+    /(\\{1,2})(?:\[([\s\S]*?)\1\]|\(([\s\S]*?)\1\))|\\{2,}/g,
+    (match, _slashes: string, display: string | undefined, inline: string | undefined) =>
+      !_slashes ? match : display !== undefined ? `\n$$\n${display.trim()}\n$$\n` : `$${(inline ?? '').trim()}$`
+  )
   text = text.replace(
     /\\begin\{equation\*?\}([\s\S]*?)\\end\{equation\*?\}/g,
     (match, body: string) => `\n$$\n${body.trim()}\n$$\n`
@@ -129,7 +132,7 @@ function wrapBareLatexLinesSafe(text: string): string {
   const lines = text.split(/\r?\n/)
   const out: string[] = []
   let inDisplayMath = false
-  let mathDepth = 0
+  let bareDepth = 0
   for (const line of lines) {
     const trimmed = line.trim()
     const displayTokens = trimmed.match(/\$\$/g)?.length ?? 0
@@ -138,15 +141,24 @@ function wrapBareLatexLinesSafe(text: string): string {
       out.push(line)
       continue
     }
-    if (MATH_ENV.test(trimmed)) {
-      // Environments such as \begin{aligned} only ever live inside a math block.
-      if (/\\begin\{/.test(trimmed)) mathDepth += 1
-      if (/\\end\{/.test(trimmed)) mathDepth = Math.max(0, mathDepth - 1)
+    // Keep every environment line, including its arguments and alignment
+    // markers. Only add a display wrapper for a standalone environment.
+    if (!inDisplayMath && (bareDepth > 0 || MATH_ENV.test(trimmed))) {
+      const opening = bareDepth === 0 && trimmed.startsWith('\\begin{')
+      if (!opening && !bareDepth) {
+        out.push(line)
+        continue
+      }
+      if (opening) out.push('$$')
+      out.push(line)
+      const begins = line.match(/\\begin\{/g)?.length ?? 0
+      const ends = line.match(/\\end\{/g)?.length ?? 0
+      bareDepth = Math.max(0, bareDepth + begins - ends)
+      if (!bareDepth) out.push('$$')
       continue
     }
     if (
       inDisplayMath ||
-      mathDepth > 0 ||
       !trimmed ||
       trimmed.startsWith('$') ||
       isProseLine(trimmed) ||
@@ -162,5 +174,6 @@ function wrapBareLatexLinesSafe(text: string): string {
       `${indent}$$`
     )
   }
+  if (bareDepth) out.push('$$')
   return out.join('\n')
 }

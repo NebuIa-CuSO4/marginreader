@@ -84,6 +84,29 @@ for (const input of structural) {
   }
 }
 
+// Parse with the same Markdown plugins, then validate the actual TeX passed to KaTeX.
+const parser = require('unified').unified()
+  .use(require('remark-parse').default)
+  .use(require('remark-gfm').default)
+  .use(require('remark-math').default)
+const katex = require('katex')
+for (const body of [
+  '\\begin{array}{c|c}\n1/2 & 1/2\\\\ \\hline\n & 1\n\\end{array}',
+  '\\begin{cases}\na&=1\\\\[4pt]\nb&=2\n\\end{cases}',
+  '\\begin{aligned}\nx&=a\\\\[2pt]\n(y)&=b\n\\end{aligned}',
+  '\\begin{bmatrix}\n1&2\\\\\n3&4\n\\end{bmatrix}',
+  '\\begin{aligned}a&=\\begin{pmatrix}1\\\\2\\end{pmatrix}\\end{aligned}'
+]) {
+  for (const input of [body, '\\[\n'+body+'\n\\]', '$$\n'+body+'\n$$']) {
+    const ast=parser.parse(normalizeMathMarkdown(input))
+    const node=ast.children[0]
+    if(ast.children.length!==1 || node?.type!=='math'||node.value!==body)
+      throw Error('Damaged math environment: '+JSON.stringify(input))
+    katex.renderToString(node.value,{displayMode:true,throwOnError:true,strict:false})
+  }
+}
+console.log('ok   15 environment and spacing render cases')
+
 fs.rmSync(outDir, { recursive: true, force: true })
 if (failures > 0) {
   console.error(`${failures} failure(s)`)
